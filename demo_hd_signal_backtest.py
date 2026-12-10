@@ -1,4 +1,4 @@
-"""HD-style spot-proxy diagnostic using historical OpenAlgo spot candles.
+"""HD-style spot-proxy diagnostic using historical Angel One spot candles.
 
 This diagnostic deliberately does not fetch option symbols or option history.
 Its spot-based RSI results are proxies, not actual HD option signals.
@@ -17,7 +17,8 @@ from typing import Any, Optional
 import pandas as pd
 from dotenv import load_dotenv
 
-from core.broker import OpenAlgoBroker
+from core.angel_client import AngelOneClient
+from core.broker import AngelOneBroker
 from core.indicators import add_indicators
 from core.models import Signal, StrategyConfig
 from core.runner import _iter_trading_days, _normalize_history_df
@@ -498,7 +499,7 @@ def run_backtest(
     start_date: date,
     end_date: date,
     cfg: StrategyConfig,
-    broker: OpenAlgoBroker,
+    broker: AngelOneBroker,
     quantity: float = 1.0,
 ) -> pd.DataFrame:
     """Fetch spot candles only and evaluate HD-style spot-proxy attempts."""
@@ -516,7 +517,7 @@ def run_backtest(
     ).sort_values("datetime").reset_index(drop=True)
     if spot_history.empty:
         raise RuntimeError(
-            f"OpenAlgo returned no {cfg.spot_symbol} spot history for this range"
+            f"Angel One returned no {cfg.spot_symbol} spot history for this range"
         )
 
     spot_history = add_indicators(spot_history, cfg)
@@ -604,18 +605,13 @@ def main() -> int:
     if args.quantity <= 0:
         raise SystemExit("--quantity must be positive")
 
-    api_key = os.getenv("OPENALGO_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENALGO_API_KEY is not set in the environment or .env")
-    host = (
-        os.getenv("OPENALGO_HOST")
-        or os.getenv("OPENALGO_URL")
-        or "http://127.0.0.1:5002"
-    )
-    broker = OpenAlgoBroker(api_key=api_key, host=host, dry_run=True)
+    try:
+        broker = AngelOneBroker(client=AngelOneClient.from_env(), dry_run=True)
+    except RuntimeError as exc:
+        raise SystemExit(f"{exc} (check .env)") from exc
     cfg = _build_config(args)
     print(
-        f"Fetching {cfg.spot_symbol} spot candles only from OpenAlgo "
+        f"Fetching {cfg.spot_symbol} spot candles only from Angel One "
         f"for {args.start_date} through {args.end_date}...",
         flush=True,
     )

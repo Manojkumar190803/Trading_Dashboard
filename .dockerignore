@@ -1,6 +1,10 @@
 # Build artifacts
 dist/
 node_modules/
+**/node_modules/
+**/dist/
+**/__pycache__/
+**/.pytest_cache/
 .next/
 .nuxt/
 .cache/
@@ -44,6 +48,7 @@ yarn-debug.log*
 yarn-error.log*
 
 # Environment
+.env
 .env.local
 .env.*.local
 

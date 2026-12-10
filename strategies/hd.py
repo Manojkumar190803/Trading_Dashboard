@@ -19,6 +19,7 @@ class HDSideState(BaseSideState):
     alert_ready: bool = False
     alert_candle_low: Optional[float] = None
     setup_candle_time: Optional[datetime] = None
+    last_alert_candle_diagnostic: Optional[str] = None
 
 
 @dataclass
@@ -64,10 +65,10 @@ class HDSignalProvider(SignalProvider):
         if not side_state.alert_ready:
             return Signal.NONE
 
-        trend = self._market_trend(row)
-        if trend == "BULLISH" and side == "CE":
+        trend_passed, _ = self.trend_filter_status(side, row)
+        if trend_passed and side == "CE":
             return Signal.BUY_CE
-        if trend == "BEARISH" and side == "PE":
+        if trend_passed and side == "PE":
             return Signal.BUY_PE
         return Signal.NONE
 
@@ -115,6 +116,7 @@ class HDSignalProvider(SignalProvider):
         side_state.alert_ready = False
         side_state.alert_candle_low = None
         side_state.setup_candle_time = None
+        side_state.last_alert_candle_diagnostic = None
 
     def format_setup_status(self, side_state: BaseSideState) -> str:
         assert isinstance(side_state, HDSideState)
@@ -133,7 +135,8 @@ class HDSignalProvider(SignalProvider):
     ) -> Optional[str]:
         assert isinstance(side_state, HDSideState)
         if side_state.alert_ready:
-            return "ALERT_READY"
+            trend_passed, _ = self.trend_filter_status(side, row)
+            return "ALERT_READY" if trend_passed else "EMA_TREND_FILTER_FAILED"
         if side_state.setup_pending:
             return "WAITING_FOR_ALERT_CANDLE"
         if self._market_trend(row) == "AMBIGUOUS":
@@ -152,12 +155,55 @@ class HDSignalProvider(SignalProvider):
             return "AMBIGUOUS"
         return "BULLISH" if bullish else "BEARISH"
 
-    def _is_alert_candle(self, row: pd.Series) -> bool:
-        if float(row["close"]) <= float(row["open"]):
-            return False
+    def trend_filter_status(self, side: str, row: pd.Series) -> tuple[bool, str]:
+        trend = self._market_trend(row)
+        ema_values = []
+        for column, label in (
+            ("spot_ema13", "EMA13"),
+            ("spot_ema20", "EMA20"),
+            ("spot_ema50", "EMA50"),
+        ):
+            value = row.get(column)
+            formatted = "NA" if value is None or pd.isna(value) else f"{float(value):.2f}"
+            ema_values.append(f"{label}={formatted}")
+
+        required_trend = "BULLISH" if side == "CE" else "BEARISH"
+        passed = trend == required_trend
+        status = "PASSED" if passed else "FAILED"
+        return passed, (
+            f"spot EMA trend filter {status}: {trend} "
+            f"({', '.join(ema_values)}); {side} requires {required_trend}"
+        )
+
+    def alert_candle_status(self, row: pd.Series) -> tuple[bool, str]:
+        open_price = float(row["open"])
+        high = float(row["high"])
+        low = float(row["low"])
+        close = float(row["close"])
+        total_range = high - low
+        body = close - open_price
+        body_percent = abs(body) / total_range * 100 if total_range > 0 else 0.0
+        threshold_percent = self.hd_cfg.strong_body_threshold * 100
+
+        if close <= open_price:
+            return False, (
+                f"next candle FAILED: red close {close:.2f} <= open {open_price:.2f}"
+            )
         if is_strong_green_candle(row, self.hd_cfg.strong_body_threshold):
-            return True
-        return is_hammer_candle(row)
+            return True, (
+                f"next candle PASSED: strong green body {body_percent:.1f}% "
+                f"(threshold {threshold_percent:.0f}%)"
+            )
+        if is_hammer_candle(row):
+            return True, "next candle PASSED: green hammer"
+        return False, (
+            f"next candle FAILED: green body {body_percent:.1f}% is below "
+            f"the {threshold_percent:.0f}% strong-candle threshold and it is not a hammer"
+        )
+
+    def _is_alert_candle(self, row: pd.Series) -> bool:
+        passed, _ = self.alert_candle_status(row)
+        return passed
 
     def _update_setup(
         self,
@@ -169,7 +215,9 @@ class HDSignalProvider(SignalProvider):
         rsi = row.get("rsi3")
         if ss.setup_pending:
             ss.setup_pending = False
-            if self._is_alert_candle(row):
+            alert_candle_passed, diagnostic = self.alert_candle_status(row)
+            ss.last_alert_candle_diagnostic = diagnostic
+            if alert_candle_passed:
                 ss.alert_ready = True
                 ss.alert_candle_low = float(row["low"])
 
@@ -185,3 +233,4 @@ class HDSignalProvider(SignalProvider):
             ss.setup_pending = True
             ss.setup_candle_time = row.get("datetime")
             ss.alert_candle_low = None
+            ss.last_alert_candle_diagnostic = None

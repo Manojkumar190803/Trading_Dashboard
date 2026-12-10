@@ -1,6 +1,6 @@
 .PHONY: help build up down logs restart clean test backtest shell
 
-DOCKER_COMPOSE := docker-compose
+DOCKER_COMPOSE := docker compose
 STRATEGY ?= ema21
 SCRIPT ?= NIFTY
 MODE ?= live
@@ -23,7 +23,7 @@ help:
 	@echo ""
 	@echo "Development:"
 	@echo "  make dev                Start in development mode"
-	@echo "  make shell              Open shell in strategy_worker"
+	@echo "  make shell              Open shell in trading_platform"
 	@echo "  make logs               Follow all logs"
 	@echo "  make logs-strategy      Follow strategy worker logs"
 	@echo "  make logs-react         Follow react dashboard logs"
@@ -39,7 +39,7 @@ help:
 	@echo "  make clean              Remove all containers and volumes"
 	@echo "  make test               Run tests in container"
 	@echo "  make lint               Run linting"
-	@echo "  make exec CMD=<cmd>     Execute command in strategy_worker"
+	@echo "  make exec CMD=<cmd>     Execute command in trading_platform"
 	@echo ""
 	@echo "Environment Variables:"
 	@echo "  STRATEGY={ema21,2bc,hd,tc,etc}  (default: ema21)"
@@ -61,7 +61,7 @@ up:
 	@echo "Starting all services..."
 	$(DOCKER_COMPOSE) up -d
 	@echo "Services started. Access dashboard at:"
-	@echo "  React:     http://localhost:3000"
+	@echo "  React:     http://localhost:3005"
 
 down:
 	@echo "Stopping all services..."
@@ -84,23 +84,20 @@ logs:
 	$(DOCKER_COMPOSE) logs -f
 
 logs-strategy:
-	$(DOCKER_COMPOSE) logs -f strategy_worker
+	$(DOCKER_COMPOSE) logs -f trading_platform
 
 logs-react:
-	$(DOCKER_COMPOSE) logs -f react_dashboard
+	$(DOCKER_COMPOSE) logs -f trading_platform
 
 shell:
-	@echo "Opening shell in strategy_worker..."
-	$(DOCKER_COMPOSE) exec strategy_worker bash
+	@echo "Opening shell in trading_platform..."
+	$(DOCKER_COMPOSE) exec trading_platform bash
 
 backtest:
 	@echo "Running backtest (Strategy: $(STRATEGY), Script: $(SCRIPT), Period: $(START_DATE) to $(END_DATE))..."
-	$(DOCKER_COMPOSE) run --rm strategy_worker \
-		-e STRATEGY=$(STRATEGY) \
-		-e SCRIPT=$(SCRIPT) \
-		-e MODE=backtest \
-		-e START_DATE=$(START_DATE) \
-		-e END_DATE=$(END_DATE)
+	$(DOCKER_COMPOSE) run --rm --no-deps trading_platform \
+		python3 run_strategy.py --strategy $(STRATEGY) --script $(SCRIPT) \
+		--mode backtest --start $(START_DATE) --end $(END_DATE)
 
 backtest-ema21:
 	@echo "Running EMA21 backtest..."
@@ -112,29 +109,25 @@ backtest-2bc:
 
 live:
 	@echo "Starting live trading (Strategy: $(STRATEGY), Script: $(SCRIPT))..."
-	$(DOCKER_COMPOSE) run --rm strategy_worker \
-		-e STRATEGY=$(STRATEGY) \
-		-e SCRIPT=$(SCRIPT) \
-		-e MODE=live
+	$(DOCKER_COMPOSE) run --rm --no-deps trading_platform \
+		python3 run_strategy.py --strategy $(STRATEGY) --script $(SCRIPT) --mode live
 
 paper:
 	@echo "Starting paper trading (Strategy: $(STRATEGY), Script: $(SCRIPT))..."
-	$(DOCKER_COMPOSE) run --rm strategy_worker \
-		-e STRATEGY=$(STRATEGY) \
-		-e SCRIPT=$(SCRIPT) \
-		-e MODE=paper
+	$(DOCKER_COMPOSE) run --rm --no-deps trading_platform \
+		python3 run_strategy.py --strategy $(STRATEGY) --script $(SCRIPT) --mode paper
 
 test:
 	@echo "Running tests..."
-	$(DOCKER_COMPOSE) exec strategy_worker pytest -v
+	$(DOCKER_COMPOSE) exec trading_platform pytest -v
 
 lint:
 	@echo "Running linting..."
-	$(DOCKER_COMPOSE) exec strategy_worker flake8 .
+	$(DOCKER_COMPOSE) exec trading_platform flake8 .
 
 exec:
-	@echo "Executing command in strategy_worker..."
-	$(DOCKER_COMPOSE) exec strategy_worker $(CMD)
+	@echo "Executing command in trading_platform..."
+	$(DOCKER_COMPOSE) exec trading_platform $(CMD)
 
 clean:
 	@echo "Cleaning up containers and volumes..."
@@ -142,16 +135,16 @@ clean:
 	@echo "Cleanup complete"
 
 inspect:
-	@echo "Inspecting strategy_worker container..."
-	docker inspect strategy_worker
+	@echo "Inspecting trading_platform container..."
+	docker inspect trading_platform
 
 push:
 	@echo "Pushing images to registry (set REGISTRY env var)"
-	docker-compose push
+	$(DOCKER_COMPOSE) push
 
 pull:
 	@echo "Pulling images from registry (set REGISTRY env var)"
-	docker-compose pull
+	$(DOCKER_COMPOSE) pull
 
 ps:
 	@echo "Process list:"

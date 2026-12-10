@@ -79,16 +79,16 @@ const Dashboard: React.FC = () => {
         {/* Header */}
         <div className="flex items-start justify-between">
           <div>
-            <h1 className="text-4xl font-bold text-text-primary mb-2">Trading Dashboard</h1>
+            <h1 className="text-xl font-semibold text-text-primary mb-1">Overview</h1>
             <p className="text-text-secondary">
-              Live overview of your trading account and market positions
+              Account, margin and open positions
             </p>
           </div>
           <div className="flex flex-col gap-3">
             {/* Engine Status */}
-            <div className={clsx('flex items-center gap-3 px-4 py-2 rounded-lg border', statusColor.bg)}>
-              <div className={clsx('w-3 h-3 rounded-full animate-pulse', statusColor.dot)} />
-              <span className={clsx('font-semibold text-sm', statusColor.text)}>
+            <div className={clsx('flex items-center gap-3 px-4 py-2 rounded border', statusColor.bg)}>
+              <div className={clsx('w-2 h-2 rounded-full', statusColor.dot)} />
+              <span className={clsx('font-medium text-sm', statusColor.text)}>
                 Engine: {metrics.engine_status}
               </span>
             </div>
@@ -98,15 +98,15 @@ const Dashboard: React.FC = () => {
         {/* Metrics Grid - Only 4 Essential Cards */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <MetricCard
-            label="Live Net MTM (₹)"
+            label="Net MTM"
             value={formatCurrency(metrics.net_mtm)}
-            sublabel="Mark to Market"
+            sublabel="Mark to market"
             icon={<TrendingUp size={16} />}
             color={mtmColor}
             trend={isProfit ? 'up' : 'down'}
           />
           <MetricCard
-            label="Available Margin"
+            label="Available margin"
             value={formatCurrency(metrics.available_margin)}
             sublabel={
               <span
@@ -128,16 +128,16 @@ const Dashboard: React.FC = () => {
             color="cyan"
           />
           <MetricCard
-            label="Live Positions"
+            label="Open positions"
             value={metrics.active_trades}
-            sublabel="Open Positions"
+            sublabel="Net quantity ≠ 0"
             icon={<Activity size={16} />}
             color="yellow"
           />
           <MetricCard
             label="Strategy"
             value="Active"
-            sublabel="Ready for Trade"
+            sublabel="Ready to trade"
             icon={<Zap size={16} />}
             color="green"
           />
@@ -145,18 +145,20 @@ const Dashboard: React.FC = () => {
 
         {/* Sync Status Footer */}
         <div className="text-sm text-text-secondary">
-          {lastUpdated
-            ? `Account data · Last update: ${new Date(lastUpdated).toLocaleTimeString('en-IN')}`
-            : accountLoading
-              ? 'Connecting to account data'
-              : 'Account data unavailable'}
+          {accountError
+            ? `${accountError}${lastUpdated ? ` (last snapshot: ${new Date(lastUpdated).toLocaleString('en-IN')})` : ''}`
+            : lastUpdated
+              ? `Account data · Last update: ${new Date(lastUpdated).toLocaleTimeString('en-IN')}`
+              : accountLoading
+                ? 'Connecting to account data'
+                : 'Account data unavailable'}
         </div>
       </div>
 
       <section className="space-y-4 border-t border-bg-tertiary pt-6">
         <div className="flex items-center gap-3">
           <ExecutionModeBadge mode="TEST" />
-          <h2 className="text-lg font-semibold text-text-primary">Test Activity</h2>
+          <h2 className="text-base font-semibold text-text-primary">Test activity</h2>
         </div>
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
           <MetricCard
@@ -188,7 +190,7 @@ const Dashboard: React.FC = () => {
             color="cyan"
           />
         </div>
-        <div className="divide-y divide-bg-tertiary rounded-md border border-bg-tertiary">
+        <div className="divide-y divide-bg-tertiary rounded-md border border-bg-tertiary bg-bg-surface">
           {testActivity.alerts.length === 0 ? (
             <p className="px-4 py-3 text-sm text-text-secondary">No Test signals or events yet.</p>
           ) : testActivity.alerts.slice(0, 5).map((alert) => (
@@ -196,8 +198,8 @@ const Dashboard: React.FC = () => {
               <span className="font-mono text-xs text-text-tertiary">
                 {new Date(alert.timestamp).toLocaleTimeString()}
               </span>
-              <span className="rounded bg-amber-300 px-2 py-0.5 text-[10px] font-black text-black">TEST</span>
-              <span className="text-xs font-semibold text-amber-300">{alert.category}</span>
+              <span className="rounded bg-accent-yellow/15 px-1.5 py-0.5 text-[10px] font-medium text-accent-yellow">TEST</span>
+              <span className="text-xs font-medium text-text-secondary">{alert.category}</span>
               <span className="min-w-0 flex-1 text-sm text-text-primary">{alert.message}</span>
             </div>
           ))}

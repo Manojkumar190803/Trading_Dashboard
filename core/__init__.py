@@ -9,7 +9,7 @@ from core.models import (
     BaseSideState,
     DayState,
 )
-from core.broker import BrokerInterface, ConsoleBroker, OpenAlgoBroker, HistoricalReplayBroker
+from core.broker import BrokerInterface, ConsoleBroker, AngelOneBroker, HistoricalReplayBroker
 from core.indicators import compute_rsi, add_indicators
 
 __all__ = [
@@ -24,7 +24,7 @@ __all__ = [
     "DayState",
     "BrokerInterface",
     "ConsoleBroker",
-    "OpenAlgoBroker",
+    "AngelOneBroker",
     "HistoricalReplayBroker",
     "compute_rsi",
     "add_indicators",

@@ -8,3 +8,4 @@ replay_reports_sample/
 .DS_Store
 .coverage
 logs/
+data/.angel_session.json*

@@ -10,14 +10,16 @@ behavior is specified separately in [`docs/`](docs/).
 
 ## Application and Data Flow
 
-The React/Vite frontend is served on port `3000`. It calls the Flask API
+The React/Vite frontend listens on port `3000` inside the container and is
+published on host port `3005` by default (`DASHBOARD_HOST_PORT` overrides it),
+so open <http://localhost:3005>. It calls the Flask API
 (port `5003`) for database-backed instrument and analytics data. Express
 (port `4000`) serves selected files, reset operations, and the dashboard
-snapshot stream. PostgreSQL stores instrument configuration; OpenAlgo provides
-broker account and market data.
+snapshot stream. PostgreSQL stores instrument configuration; the account
+snapshot comes directly from Angel One (SmartAPI).
 
 ```text
-OpenAlgo -> dashboard_exporter -> logs/dashboard_data.json
+Angel One -> dashboard_exporter -> logs/dashboard_data.json
                                       |                  |
                                       v                  v
                                Express SSE         Positions /
@@ -27,7 +29,7 @@ React Instruments -> Flask API -> PostgreSQL -> strategy_daemon
                                                -> strategy runners
 ```
 
-The browser never receives the OpenAlgo API key or connects directly to the
+The browser never receives the Angel One credentials or connects directly to the
 broker websocket. The dashboard snapshot stream is independent of the Python
 strategy runner's market-data and order-execution connection.
 
@@ -40,6 +42,22 @@ trades, broker identity, and strategy/status cards. The page receives account
 snapshots over Express `/dashboard-stream` (SSE) and has a 120-second local
 snapshot fetch as a fallback.
 
+The **Engine** badge reports whether the page has a usable account snapshot:
+`Ready` when today's snapshot loaded, `Connecting` while loading, and
+`Unavailable` when the snapshot is missing, unreadable, or not from today (see
+[Data Freshness](#data-freshness)). The footer states the reason, for example
+`Account data is from 09/12/2026, not today`, and **Last update** is the time
+inside the snapshot, not the time the page was opened.
+
+**Net MTM** is the open (unrealised) P&L of positions that still have a net
+quantity. Booked P&L of closed positions is reported separately. Both are
+derived from Angel One's position book because its funds endpoint can show
+`0.00` while the position book already has booked profit. **Available margin**
+is Angel One's `availablecash` field, which Angel One reports as a net figure
+(free cash plus pledged collateral minus amount used). The other margin fields
+(`net`, `collateral`, `utiliseddebits`, ...) are kept unchanged in
+`logs/dashboard_data.json` under `account` for comparison.
+
 The exporter fetches a full account snapshot every 120 seconds while flat,
 every 30 seconds with an open position, and after order-fill events. It also
 applies active-position LTP websocket ticks to the snapshot. The frontend's
@@ -48,7 +66,8 @@ instrument status and daemon logs to verify that a strategy process is running.
 
 The page's **Test Activity** section is separate from the broker account
 snapshot. It shows virtual open positions, P&L, completed trades, and Test
-signals/events from `/api/test-trading`.
+signals/events from `/api/test-trading`. It covers **today only** (IST); older
+virtual trades stay in `logs/test_trading_<id>.json` but are not counted.
 
 ### Positions (`/positions`)
 
@@ -59,7 +78,7 @@ a broker refresh. It does not submit or close orders.
 
 Live broker positions and Test virtual positions are displayed in separate
 sections. Test positions and P&L come from the virtual trading ledger, not the
-OpenAlgo account snapshot.
+Angel One account snapshot.
 
 The displayed counts are based on rows in the current snapshot, not a durable
 trade-history query. The open-position count currently includes only positive
@@ -86,10 +105,10 @@ Performance** and use Live analytics data; Test results are not mixed into them.
 
 | API | Purpose |
 | --- | --- |
-| `GET /api/analytics/summary` | Summary metrics synthesized from the current account snapshot. |
+| `GET /api/analytics/summary` | Summary metrics synthesized from today's account snapshot. An older snapshot returns zeros with `stale: true` and a message. |
 | `GET /api/analytics/daily?year=YYYY&month=MM` | Daily P&L and monthly summary for the requested period. |
 | `POST /api/analytics/daily/reset?year=YYYY&month=MM` | Reset saved daily P&L for the selected period. |
-| `GET /api/test-trading` | Aggregated per-instrument Test virtual positions, orders, trades, alerts, and P&L. |
+| `GET /api/test-trading` | Today's per-instrument Test virtual positions, orders, trades, alerts, and P&L. |
 
 Daily data can combine `logs/daily_pnl.json`, database records, and current
 account snapshots. The calendar's trade count is based on completed BUY
@@ -131,9 +150,8 @@ Check the broker separately.
 In `TEST` mode, the runner uses live market data for strategy evaluation but
 routes orders to its virtual Test broker. Test orders, positions, P&L, and
 alerts are persisted separately in `logs/test_trading_<id>.json`; Test mode
-does not submit order mutations to OpenAlgo or write into the shared Live
-monitoring and alert records. Changing an instrument's mode does not change the
-global OpenAlgo account mode.
+does not submit order mutations to the broker or write into the shared Live
+monitoring and alert records.
 
 Partial booking is configured once in **Configure Global Trade Management** on
 the Instruments page. Its enable flag, initial RR, lots per booking, and RR
@@ -165,26 +183,24 @@ clock, and a dark/light theme toggle. Theme and other selected UI preferences
 are stored in browser local storage; they are not shared across browsers and
 are not the durable instrument database.
 
-The dashboard's per-instrument `LIVE`/`TEST` selector is separate from the
-global OpenAlgo `LIVE`/`ANALYZER` account mode. It does not switch the broker's
-account mode. A `mode` field may be present in the account snapshot, but
-changing it does not start, stop, or change a strategy runner. Use
-`python3 set_openalgo_mode.py --get` to inspect the configured mode or
-`python3 set_openalgo_mode.py --set analyzer` to change it. Recreate
-`dashboard_exporter` for changed container environment values to take effect.
-Verify broker and strategy mode before live trading.
+The account snapshot always shows your real Angel One account; Angel One has
+no separate analyzer/paper mode. The per-instrument `LIVE`/`TEST` selector only
+decides whether a strategy runner places real orders or virtual ones. Recreate
+`trading_platform` for changed container environment values (such as the
+`ANGEL_*` credentials) to take effect; this also restarts its managed
+strategies. Verify strategy mode before live trading.
 
 ## Data Sources and Refresh
 
 | Data | Source | Used by |
 | --- | --- | --- |
-| Account, funds, positions, and orders | `dashboard_exporter` writes `logs/dashboard_data.json` from OpenAlgo | Home, Positions, Orderbook, some Analytics endpoints |
+| Account, funds, positions, and orders | `dashboard_exporter` writes `logs/dashboard_data.json` from Angel One | Home, Positions, Orderbook, some Analytics endpoints |
 | Account snapshot stream | Express watches the JSON file and sends `/dashboard-stream` events | Home page |
 | Instrument configuration/status | Flask API backed by PostgreSQL | Instruments page and strategy daemon |
 | Global trailing and partial-booking policy | `trailingStopsConfig` in `logs/instruments_config.json` | Strategy daemon and all managed strategy runners |
 | Strategy monitoring | `logs/monitoring_YYYYMMDD.csv` | Logs page |
 | Strategy alerts | `logs/trade_alerts_<symbol>_YYYYMMDD.csv` | Logs page |
-| Test virtual trading activity | `logs/test_trading_<id>.json`, aggregated by `/api/test-trading` | Dashboard, Positions, Orderbook, Analytics, and Logs Test sections |
+| Test virtual trading activity | `logs/test_trading_<id>.json`, aggregated by `/api/test-trading` (today only) | Dashboard, Positions, Orderbook, Analytics, and Logs Test sections |
 | ATM lock | `logs/atm_lock_<symbol>_YYYYMMDD.json` | Logs page |
 | Daily P&L history | `logs/daily_pnl.json` and PostgreSQL | Analytics page |
 | Analytics fallback/reset state | `logs/analytics_trades.csv` and `logs/analytics_reset.txt` | Analytics page |
@@ -194,9 +210,30 @@ Positions and Orderbook reread the local snapshot every 60 seconds. Analytics
 and Logs use their own API/file refresh intervals. These UI refreshes do not
 guarantee that the underlying broker data is fresh.
 
+## Data Freshness
+
+The pages show **today's** activity only.
+
+- **Account snapshot.** Home, Positions, Orderbook and Analytics ignore a
+  `dashboard_data.json` whose `timestamp` is not today. The page shows the
+  Engine as `Unavailable` with the snapshot's date instead of yesterday's
+  balance, positions, orders and P&L. This usually means the exporter cannot
+  log in to Angel One (missing or wrong `ANGEL_*` values); see
+  [DOCKER.md](DOCKER.md#angel-one-setup).
+- **Test activity.** `/api/test-trading` returns only orders, trades and
+  positions dated today (IST). When a Test ledger starts, any virtual order
+  still open, and any virtual position still held, from an earlier day is
+  cancelled/dropped, because intraday virtual orders and positions do not
+  carry over. Completed trades remain in the ledger file.
+- **History.** The Analytics calendar and monthly summary intentionally show
+  past days, from `logs/daily_pnl.json` and PostgreSQL.
+
+Opening the Angel One app or website does not feed the dashboard. The exporter
+logs in itself with the `ANGEL_*` values.
+
 ## Run the Frontend Locally
 
-The full application also needs Flask, PostgreSQL, OpenAlgo, and (for managed
+The full application also needs Flask, PostgreSQL, Angel One credentials, and (for managed
 live strategies) the Python daemon. Running the frontend alone is useful for
 UI work but does not start those services.
 
@@ -218,16 +255,17 @@ npm run build
 
 | Port | Service |
 | --- | --- |
-| `3000` | React/Vite frontend |
+| `3005` (container `3000`) | React/Vite frontend |
 | `4000` | Express helper and SSE stream |
 | `5003` | Flask API |
 | `5432` | PostgreSQL, external to the current Compose stack |
 
 - If API-backed pages fail, check Flask logs, its PostgreSQL connection, and
   the frontend `API_TARGET`.
-- If account data is stale, check `logs/dashboard_data.json`, exporter logs,
-  OpenAlgo authentication, and that REST and websocket URLs reach the same
-  OpenAlgo instance.
+- If the Engine shows `Unavailable`, check `logs/dashboard_data.json`'s
+  `timestamp`, the exporter messages (`docker compose logs trading_platform`),
+  and the `ANGEL_*` credentials. A wrong PIN or TOTP secret stops the login and
+  the exporter logs the Angel One error.
 - If an instrument does not start, confirm its database status is `ACTIVE`
   and inspect `strategy_daemon` and per-instrument strategy logs.
 - If Logs is empty, check whether the expected dated files exist under
@@ -242,11 +280,16 @@ npm run build
 | `frontend-react/src/pages/` | Dashboard, Positions, Orderbook, Analytics, Instruments, and Logs pages |
 | `frontend-react/src/components/Layout.tsx` | Navigation, theme control, and shared layout |
 | `frontend-react/src/hooks/useInstruments.ts` | Instrument API requests and mapping |
-| `frontend-react/src/hooks/useData.ts` | Snapshot and analytics data access |
+| `frontend-react/src/hooks/useData.ts` | Snapshot and analytics data access, including the stale-snapshot check |
+| `frontend-react/src/utils/snapshot-freshness.js` | Decides whether a snapshot is from today |
+| `frontend-react/vite.config.ts` | Dev server; serves `/logs/*` before Vite's page fallback |
 | `frontend-react/server.js` | Express file helpers, resets, and SSE |
 | `api_server.py` | Flask API |
 | `core/db_models.py` | Database models |
-| `export_dashboard_data.py` | OpenAlgo account snapshot exporter |
+| `export_dashboard_data.py` | Angel One account snapshot exporter (REST, price and order websockets) |
+| `core/angel_client.py` | Angel One login, session sharing, REST calls and field mapping |
+| `core/angel_instruments.py` | Angel One instrument master (symbol tokens, expiries, lot sizes) |
+| `core/dashboard_data.py` | Builds the account snapshot and the daily P&L archive |
 | `strategy_daemon.py` | Active instrument reconciliation |
 | `run_strategy.py` | Strategy runner entry point |
 | `docker-compose.yml` | Service and runtime configuration |

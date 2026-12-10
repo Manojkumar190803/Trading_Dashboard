@@ -1,13 +1,13 @@
 /**
- * Real Account Data Provider - Reads account data from the configured OpenAlgo connection
+ * Real Account Data Provider - Reads account data from the Angel One account snapshot
  */
 
 import { DashboardMetrics, Position, Order } from '@/types'
 
 /**
- * Fetch real OpenAlgo account data
+ * Fetch real Angel One account data
  */
-export async function fetchOpenAlgoData(): Promise<{
+export async function fetchAngelOneData(): Promise<{
   account: Record<string, any>;
   positions: Position[];
   orders: Order[];
@@ -39,15 +39,15 @@ export async function fetchOpenAlgoData(): Promise<{
       })),
     };
   } catch (error) {
-    console.error('Error fetching OpenAlgo data:', error);
+    console.error('Error fetching Angel One data:', error);
     return null;
   }
 }
 
 /**
- * Build real metrics from OpenAlgo account data
+ * Build real metrics from Angel One account data
  */
-export function buildMetricsFromOpenAlgo(
+export function buildMetricsFromAngelOne(
   account: Record<string, any>,
   positions: Position[]
 ): DashboardMetrics {
@@ -75,7 +75,7 @@ export function buildMetricsFromOpenAlgo(
 }
 
 /**
- * Detect the mode reported by the configured OpenAlgo account snapshot
+ * Detect the mode reported by the Angel One account snapshot
  */
 export async function detectMode(): Promise<'analyzer' | 'live'> {
   try {

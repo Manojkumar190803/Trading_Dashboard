@@ -99,7 +99,7 @@ const Instruments: React.FC = () => {
     }
   }
 
-  // Validate symbol with OpenAlgo
+  // Validate symbol with the API
   const validateSymbol = async (symbol: string) => {
     if (!symbol) return
     
@@ -303,7 +303,7 @@ const Instruments: React.FC = () => {
         </div>
         <button
           onClick={() => setShowForm(true)}
-          className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-accent-cyan to-accent-blue text-bg-primary rounded-lg hover:shadow-lg hover:shadow-accent-cyan/50 transition-all duration-200 font-semibold"
+          className="flex items-center gap-2 px-4 py-2 bg-accent-cyan text-bg-primary rounded hover:bg-accent-cyan/85 transition-colors font-medium"
         >
           <Plus size={20} />
           Add Instrument
@@ -515,7 +515,7 @@ const Instruments: React.FC = () => {
                 ))}
               </div>
               <p className="mt-2 text-xs text-text-tertiary">
-                Forward Test uses live OpenAlgo market data and simulated orders only; it does not place real broker orders.
+                Forward Test uses live Angel One market data and simulated orders only; it does not place real broker orders.
               </p>
             </div>
             <div>
@@ -674,7 +674,7 @@ const Instruments: React.FC = () => {
       <div className="pt-2 mt-8 border-t-2 border-accent-cyan/20"></div>
 
       {/* Global Trailing Stops Configuration */}
-      <div className="bg-gradient-to-r from-accent-cyan/5 to-accent-blue/5 rounded-lg border-2 border-accent-cyan/40 overflow-hidden shadow-lg shadow-accent-cyan/10">
+      <div className="rounded-lg border border-bg-tertiary overflow-hidden">
         <button
           onClick={() => setShowTrailingConfig(!showTrailingConfig)}
           className="w-full px-6 py-4 flex items-center justify-between hover:bg-accent-cyan/10 transition-colors group"

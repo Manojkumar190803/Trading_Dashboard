@@ -448,6 +448,40 @@ def test_live_exit_waits_for_fill_and_does_not_submit_duplicate_sell(monkeypatch
     assert sum(alert.category == "EXIT" for alert in engine.alerts) == 1
 
 
+def test_exit_retries_after_delayed_stop_cancellation(monkeypatch):
+    from core import runner
+
+    broker = ReconciledBroker(130)
+    stop_status = {"order_status": "open"}
+    monkeypatch.setattr(
+        broker, "get_order_status",
+        lambda order_id: stop_status if order_id == "OPEN-SL" else {"order_status": "open"},
+    )
+    engine = _make_engine()
+    engine.broker = broker
+    _attach_position(engine, "PE")
+    position = engine.state.pe.position
+    position.protective_stop_order_id = "OPEN-SL"
+    timestamp = datetime(2026, 8, 8, 11, 0)
+
+    engine._exit_position(engine.state.pe, timestamp, 130, "EMA exit")
+    assert broker.market_orders == []
+    assert position.pending_exit is not None
+    assert position.pending_exit.phase == "cancelling_stop"
+    assert position.pending_exit.reason == "EMA exit"
+
+    stop_status["order_status"] = "cancelled"
+    runner._clear_positions_missing_from_broker([engine], broker)
+    engine.process_tick("PE", 100.0, timestamp + timedelta(seconds=5))
+
+    assert broker.stop_orders == []
+    assert len(broker.market_orders) == 1
+    assert position.pending_exit is not None
+    assert position.pending_exit.reason == "EMA exit"
+    engine.process_tick("PE", 100.0, timestamp + timedelta(seconds=6))
+    assert len(broker.market_orders) == 1
+
+
 def test_exit_fill_is_reconciled_by_poll_without_new_ticks(monkeypatch):
     from core import runner
 
@@ -468,6 +502,95 @@ def test_exit_fill_is_reconciled_by_poll_without_new_ticks(monkeypatch):
     assert engine.state.pe.position is None
     assert engine.realized_pnl == 650.0
     assert len(broker.market_orders) == 1
+
+
+@pytest.mark.parametrize("phase", ["cancelling_stop", "submitted", "submission_uncertain"])
+def test_pending_exit_survives_restart(monkeypatch, tmp_path, phase):
+    from core.models import PendingExit
+
+    monkeypatch.setenv("LOGS_DIR", str(tmp_path))
+    engine = _make_engine()
+    engine.persist_alerts = True
+    _attach_position(engine, "PE")
+    position = engine.state.pe.position
+    position.protective_stop_order_id = "OPEN-SL"
+    position.pending_exit = PendingExit(
+        "MKT-1" if phase == "submitted" else None,
+        130, "EMA exit", False, 99.0, phase=phase,
+        cancellation_requested=True, cancel_retry_at=datetime(2026, 8, 8, 11, 0),
+    )
+    engine._persist_exit_intent(position)
+
+    recovered = _make_engine()
+    recovered.persist_alerts = True
+    _attach_position(recovered, "PE")
+    restored = recovered.state.pe.position
+    recovered._restore_exit_intent(restored)
+
+    assert restored.pending_exit == position.pending_exit
+    assert restored.protective_stop_order_id == "OPEN-SL"
+    restored.pending_exit = None
+    recovered._persist_exit_intent(restored)
+    assert not recovered._exit_intent_path(restored).exists()
+
+
+def test_pending_exit_blocks_stop_restoration_and_trailing(monkeypatch):
+    from core.models import PendingExit
+
+    broker = ReconciledBroker(130)
+    engine = _make_engine()
+    engine.broker = broker
+    _attach_position(engine, "PE")
+    position = engine.state.pe.position
+    position.pending_exit = PendingExit(None, 130, "EMA exit", False, 100, phase="cancelling_stop")
+
+    engine._place_protective_stop("PE", position, position.entry_time)
+    engine._refresh_protective_stop("PE", position, position.entry_time)
+
+    assert broker.stop_orders == []
+    assert broker.modified_stop_orders == []
+
+
+def test_failed_stop_cancellation_is_retried_without_duplicate_sell(monkeypatch):
+    broker = ReconciledBroker(130)
+    calls = []
+    monkeypatch.setattr(broker, "cancel_order", lambda order_id: calls.append(order_id) or False)
+    monkeypatch.setattr(broker, "get_order_status", lambda order_id: {"order_status": "trigger pending"})
+    engine = _make_engine()
+    engine.broker = broker
+    _attach_position(engine, "PE")
+    position = engine.state.pe.position
+    position.protective_stop_order_id = "OPEN-SL"
+    timestamp = datetime(2026, 8, 8, 11, 0)
+
+    engine._exit_position(engine.state.pe, timestamp, 130, "EMA exit")
+    engine.process_tick("PE", 110, timestamp + timedelta(seconds=1))
+    assert calls == ["OPEN-SL"]
+    engine.process_tick("PE", 110, timestamp + timedelta(seconds=16))
+    assert calls == ["OPEN-SL", "OPEN-SL"]
+    assert broker.market_orders == []
+    assert position.pending_exit.reason == "EMA exit"
+
+
+def test_recovered_uncertain_exit_does_not_resubmit_sell(monkeypatch, tmp_path):
+    from core.models import PendingExit
+
+    monkeypatch.setenv("LOGS_DIR", str(tmp_path))
+    engine = _make_engine()
+    engine.persist_alerts = True
+    _attach_position(engine, "PE")
+    position = engine.state.pe.position
+    position.pending_exit = PendingExit(None, 130, "EMA exit", False, 100, phase="submission_uncertain")
+    engine._persist_exit_intent(position)
+    position.pending_exit = None
+    engine._restore_exit_intent(position)
+    broker = ReconciledBroker(130)
+    engine.broker = broker
+
+    engine.process_tick("PE", 90, datetime(2026, 8, 8, 11, 0))
+
+    assert broker.market_orders == []
+    assert position.pending_exit.phase == "submission_uncertain"
 
 
 @pytest.mark.parametrize("remaining", [130, 65])
@@ -639,11 +762,13 @@ def test_exit_does_not_send_market_sell_if_protective_stop_filled_during_cancel(
         datetime(2026, 8, 8, 11, 0),
         130,
         "test stop exit",
+        is_hard_sl=True,
     )
 
     assert broker.cancelled_orders == ["OPEN-SL"]
     assert broker.market_orders == []
     assert engine.state.pe.position is None
+    assert engine.state.sl_hits_today == 1
     assert any("skipped duplicate MARKET SELL" in alert.message for alert in engine.alerts)
 
 
@@ -750,6 +875,66 @@ def test_live_position_does_not_exit_on_historical_candle_low():
     row["open"] = 295.0
     row["close"] = 316.35
     row["ema21"] = 270.48
+
+    engine.process_option_candle("CE", row, None)
+
+    assert side_state.position is not None
+    assert not any(alert.category == "EXIT" for alert in engine.alerts)
+
+
+def test_live_hd_position_exits_when_completed_candle_low_breaches_stop():
+    engine = BaseStrategyEngine(
+        cfg=StrategyConfig(option_lot_size=65),
+        risk=RiskConfig(max_sl_per_day=3),
+        broker=ConsoleBroker(ltp_fallback=156.5),
+        signal_provider=HDSignalProvider(),
+    )
+    side_state = engine.signal_provider.create_side_state()
+    engine.state.ce = side_state
+    side_state.option_symbol = "NIFTY01DEC2625750CE"
+    side_state.position = Position(
+        option_symbol="NIFTY01DEC2625750CE",
+        option_type="CE",
+        quantity=65,
+        initial_quantity=65,
+        entry_price=169.05,
+        entry_time=datetime(2026, 11, 30, 11, 48, 32),
+        option_stop_level=157.95,
+        option_entry_trigger=169.05,
+        option_risk_points=11.10,
+    )
+    row = _row(datetime(2026, 11, 30, 11, 57), high=167.9, low=156.5)
+    engine.state.trading_day = row["datetime"].date()
+
+    engine.process_option_candle("CE", row, None)
+
+    assert side_state.position is None
+    assert engine.total_hard_sl_hits == 1
+    assert any("option low 156.50 <= SL 157.95" in alert.message for alert in engine.alerts)
+
+
+def test_live_hd_position_ignores_candle_that_contains_entry():
+    engine = BaseStrategyEngine(
+        cfg=StrategyConfig(option_lot_size=65),
+        risk=RiskConfig(max_sl_per_day=3),
+        broker=ConsoleBroker(ltp_fallback=156.5),
+        signal_provider=HDSignalProvider(),
+    )
+    side_state = engine.signal_provider.create_side_state()
+    engine.state.ce = side_state
+    side_state.position = Position(
+        option_symbol="NIFTY01DEC2625750CE",
+        option_type="CE",
+        quantity=65,
+        initial_quantity=65,
+        entry_price=169.05,
+        entry_time=datetime(2026, 11, 30, 11, 57, 30),
+        option_stop_level=157.95,
+        option_entry_trigger=169.05,
+        option_risk_points=11.10,
+    )
+    row = _row(datetime(2026, 11, 30, 11, 57), high=169.0, low=156.5)
+    engine.state.trading_day = row["datetime"].date()
 
     engine.process_option_candle("CE", row, None)
 
@@ -1007,7 +1192,7 @@ def test_test_alerts_are_not_written_to_live_trade_logs(monkeypatch, tmp_path):
     assert not (tmp_path / "logs").exists()
 
 
-def test_hd_rsi_dip_is_recorded_as_a_setup_event():
+def _make_hd_event_engine():
     class TestAlertBroker(ConsoleBroker):
         def __init__(self):
             super().__init__()
@@ -1028,22 +1213,118 @@ def test_hd_rsi_dip_is_recorded_as_a_setup_event():
     engine.state.atm_locked = True
     engine.state.ce = engine.signal_provider.create_side_state()
     engine.state.ce.option_symbol = "NIFTY25NOV2624950CE"
+    return engine, broker
+
+
+def test_hd_rsi_dip_event_explains_current_ema_filter_state():
+    engine, broker = _make_hd_event_engine()
     previous = _row(datetime(2026, 11, 25, 9, 57))
     previous["rsi3"] = 25.0
     current = _row(datetime(2026, 11, 25, 10, 0))
     current["rsi3"] = 19.0
+    current["spot_ema13"] = 101.0
+    current["spot_ema20"] = 100.0
+    current["spot_ema50"] = 99.0
 
     engine.process_option_candle("CE", current, previous)
 
     setup_alerts = [alert for alert in broker.test_alerts if alert[1] == "SETUP"]
-    assert setup_alerts == [
-        (
-            current["datetime"],
-            "SETUP",
-            "CE RSI dipped below 20; looking for a strong candle or hammer "
-            "on NIFTY25NOV2624950CE at 10:00",
-        )
-    ]
+    assert len(setup_alerts) == 1
+    assert setup_alerts[0][0:2] == (current["datetime"], "SETUP")
+    assert "RSI(3) dipped below 20" in setup_alerts[0][2]
+    assert "spot EMA trend filter PASSED: BULLISH" in setup_alerts[0][2]
+    assert "Waiting for the next candle" in setup_alerts[0][2]
+
+
+def test_hd_follow_up_event_explains_weak_candle_when_ema_passes():
+    engine, broker = _make_hd_event_engine()
+    previous = _row(datetime(2026, 11, 25, 9, 57))
+    previous["rsi3"] = 25.0
+    pullback = _row(datetime(2026, 11, 25, 10, 0))
+    pullback["rsi3"] = 19.0
+    confirmation = _row(
+        datetime(2026, 11, 25, 10, 3),
+        high=160.0,
+        low=149.0,
+    )
+    confirmation["open"] = 150.0
+    confirmation["close"] = 155.0
+    confirmation["rsi3"] = 25.0
+    for row in (pullback, confirmation):
+        row["spot_ema13"] = 101.0
+        row["spot_ema20"] = 100.0
+        row["spot_ema50"] = 99.0
+
+    engine.process_option_candle("CE", pullback, previous)
+    engine.process_option_candle("CE", confirmation, pullback)
+
+    setup_alerts = [alert for alert in broker.test_alerts if alert[1] == "SETUP"]
+    assert len(setup_alerts) == 2
+    assert "spot EMA trend filter PASSED: BULLISH" in setup_alerts[1][2]
+    assert "next candle FAILED: green body 45.5%" in setup_alerts[1][2]
+    assert "not a hammer" in setup_alerts[1][2]
+    assert "No trade alert generated" in setup_alerts[1][2]
+    assert engine.state.ce.pending_entry is None
+
+
+def test_hd_follow_up_event_explains_ema_failure_when_candle_passes():
+    engine, broker = _make_hd_event_engine()
+    previous = _row(datetime(2026, 11, 25, 9, 57))
+    previous["rsi3"] = 25.0
+    pullback = _row(datetime(2026, 11, 25, 10, 0))
+    pullback["rsi3"] = 19.0
+    confirmation = _row(
+        datetime(2026, 11, 25, 10, 3),
+        high=160.0,
+        low=149.0,
+    )
+    confirmation["open"] = 150.0
+    confirmation["close"] = 159.5
+    confirmation["rsi3"] = 25.0
+    for row in (pullback, confirmation):
+        row["spot_ema13"] = 99.0
+        row["spot_ema20"] = 100.0
+        row["spot_ema50"] = 101.0
+
+    engine.process_option_candle("CE", pullback, previous)
+    engine.process_option_candle("CE", confirmation, pullback)
+
+    setup_alerts = [alert for alert in broker.test_alerts if alert[1] == "SETUP"]
+    assert len(setup_alerts) == 2
+    assert "spot EMA trend filter FAILED: BEARISH" in setup_alerts[1][2]
+    assert "CE requires BULLISH" in setup_alerts[1][2]
+    assert "next candle PASSED: strong green body" in setup_alerts[1][2]
+    assert "No trade alert generated" in setup_alerts[1][2]
+    assert engine.state.ce.pending_entry is None
+
+
+def test_hd_signal_event_confirms_all_setup_filters_passed():
+    engine, broker = _make_hd_event_engine()
+    previous = _row(datetime(2026, 11, 25, 9, 57))
+    previous["rsi3"] = 25.0
+    pullback = _row(datetime(2026, 11, 25, 10, 0))
+    pullback["rsi3"] = 19.0
+    confirmation = _row(
+        datetime(2026, 11, 25, 10, 3),
+        high=160.0,
+        low=149.0,
+    )
+    confirmation["open"] = 150.0
+    confirmation["close"] = 159.5
+    confirmation["rsi3"] = 25.0
+    for row in (pullback, confirmation):
+        row["spot_ema13"] = 101.0
+        row["spot_ema20"] = 100.0
+        row["spot_ema50"] = 99.0
+
+    engine.process_option_candle("CE", pullback, previous)
+    engine.process_option_candle("CE", confirmation, pullback)
+
+    signal_alerts = [alert for alert in broker.test_alerts if alert[1] == "SIGNAL"]
+    assert len(signal_alerts) == 1
+    assert "RSI(3) dip at 10:00" in signal_alerts[0][2]
+    assert "next candle PASSED: strong green body 86.4%" in signal_alerts[0][2]
+    assert "spot EMA trend filter PASSED: BULLISH" in signal_alerts[0][2]
 
 
 def test_test_runner_does_not_write_to_live_monitoring_file(monkeypatch, tmp_path):
@@ -1384,6 +1665,45 @@ def test_hd_contract_lock_does_not_apply_a_premium_ceiling():
     assert engine.state.ce_symbol == "CE-24950"
     assert engine.state.pe_symbol == "PE-25050"
     assert engine.alerts[-1].category == "ATM_LOCK"
+
+
+def test_hd_hourly_refresh_records_lock_event_even_when_contracts_are_unchanged():
+    class ChainBroker(ConsoleBroker):
+        def search_symbols(self, query, exchange):
+            root, strike, option_type = query.split()
+            return [{
+                "symbol": f"{option_type}-{strike}",
+                "name": root,
+                "strike": int(strike),
+                "instrumenttype": option_type,
+                "expiry": "25-AUG-26",
+            }]
+
+        def get_ltp(self, symbol):
+            return 200.0
+
+    engine = BaseStrategyEngine(
+        cfg=StrategyConfig(),
+        risk=RiskConfig(),
+        broker=ChainBroker(),
+        signal_provider=HDSignalProvider(),
+    )
+    initial_lock = datetime(2026, 8, 8, 9, 20)
+    refresh_lock = datetime(2026, 8, 8, 10, 20)
+
+    engine.lock_atm_for_day(initial_lock, spot_price=25020)
+    initial_symbols = (engine.state.ce_symbol, engine.state.pe_symbol)
+    engine.lock_atm_for_day(
+        refresh_lock,
+        spot_price=25020,
+        force_refresh=True,
+    )
+
+    lock_alerts = [alert for alert in engine.alerts if alert.category == "ATM_LOCK"]
+    assert (engine.state.ce_symbol, engine.state.pe_symbol) == initial_symbols
+    assert [alert.timestamp for alert in lock_alerts] == [initial_lock, refresh_lock]
+    assert "checked at 09:20" in lock_alerts[0].message
+    assert "checked at 10:20" in lock_alerts[1].message
 
 
 def test_hd_contract_lock_ignores_legacy_premium_range_settings():

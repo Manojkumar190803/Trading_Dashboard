@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-from core.broker import HistoricalReplayBroker, OpenAlgoBroker
+from core.broker import HistoricalReplayBroker, AngelOneBroker
 from core.engine import BaseStrategyEngine, get_atm_strike
 from core.indicators import add_indicators
 from core.models import PendingEntry, RiskConfig, Signal, StrategyAlert, StrategyConfig
@@ -276,7 +276,7 @@ def _persist_live_setup_status_monitoring(
 
 def _cancel_stale_ema21_pending(
     engine: BaseStrategyEngine,
-    broker: OpenAlgoBroker,
+    broker: AngelOneBroker,
     side: str,
     candles: pd.DataFrame,
 ) -> bool:
@@ -431,7 +431,7 @@ def _restore_atm_lock(engine: BaseStrategyEngine, trading_day: date) -> bool:
 
 def _restore_atm_lock_from_positions(
     engine: BaseStrategyEngine,
-    broker: OpenAlgoBroker,
+    broker: AngelOneBroker,
     trading_day: date,
 ) -> bool:
     """Keep a restart aligned with an already-held option instrument."""
@@ -588,8 +588,8 @@ def _load_persisted_trade_alerts(
         )
 
 
-def _restore_open_positions(engine: BaseStrategyEngine, broker: OpenAlgoBroker, trading_day: date) -> None:
-    """Restore matching OpenAlgo positions and open entry orders after restart."""
+def _restore_open_positions(engine: BaseStrategyEngine, broker: AngelOneBroker, trading_day: date) -> None:
+    """Restore matching Angel One positions and open entry orders after restart."""
     path = _trade_alert_path(trading_day, engine.cfg.option_index_symbol)
     try:
         alerts = []
@@ -946,12 +946,14 @@ def _restore_open_positions(engine: BaseStrategyEngine, broker: OpenAlgoBroker, 
             float(trigger),
             float(risk),
         )
+        if not already_restored:
+            engine._restore_exit_intent(side_state.position)
         side_state.order_submission_uncertain = False
         engine.total_entries = max(
             engine.total_entries,
             sum(row.get("category") == "ENTRY" for row in alerts),
         )
-        if open_orders is not None and not already_restored:
+        if open_orders is not None and not already_restored and side_state.position.pending_exit is None:
             protective_orders = [
                 order for order in open_orders
                 if str(order.get("symbol") or "") == symbol
@@ -979,7 +981,7 @@ def _restore_open_positions(engine: BaseStrategyEngine, broker: OpenAlgoBroker, 
             has_protective_order = matching_protective_order
             if not has_protective_order:
                 engine._place_protective_stop(side, engine._side_state(side).position, entry_time)
-        logger.info("restored open %s position from OpenAlgo: %s qty=%s", side, symbol, quantity)
+        logger.info("restored open %s position from Angel One: %s qty=%s", side, symbol, quantity)
 
     for order in open_orders or []:
         symbol = str(order.get("symbol") or "")
@@ -1043,7 +1045,7 @@ def _restore_open_positions(engine: BaseStrategyEngine, broker: OpenAlgoBroker, 
             order_id=order_id,
         )
         logger.info(
-            "restored open %s entry order from OpenAlgo: %s qty=%s trigger=%.2f limit=%.2f",
+            "restored open %s entry order from Angel One: %s qty=%s trigger=%.2f limit=%.2f",
             side, symbol, quantity, trigger, limit_price,
         )
 
@@ -1057,7 +1059,7 @@ def _restore_open_positions(engine: BaseStrategyEngine, broker: OpenAlgoBroker, 
 
 def _clear_positions_missing_from_broker(
     engines: list[BaseStrategyEngine],
-    broker: OpenAlgoBroker,
+    broker: AngelOneBroker,
 ) -> None:
     """Drop local positions only after a successful broker position-book read."""
     now = _now_ist_naive()
@@ -1132,6 +1134,11 @@ def _clear_positions_missing_from_broker(
                             "is not confirmed closed; setup monitoring remains blocked",
                         )
                         continue
+                    if (
+                        order_status in {"complete", "filled", "executed"}
+                        and not (engine._is_hd_strategy() and position.breakeven_armed)
+                    ):
+                        engine._record_hard_sl_hit(now)
                 except Exception as exc:
                     logger.warning(
                         "could not cancel stale protective stop %s: %s",
@@ -1149,7 +1156,7 @@ def _clear_positions_missing_from_broker(
 
 def _poll_position_ticks(
     engines: list[BaseStrategyEngine],
-    broker: OpenAlgoBroker,
+    broker: AngelOneBroker,
     on_tick: Optional[Callable[[BaseStrategyEngine, str, str, float, datetime], None]] = None,
 ) -> set[int]:
     subscriptions: dict[str, list[tuple[BaseStrategyEngine, str, object]]] = {}
@@ -1181,7 +1188,7 @@ def _poll_position_ticks(
 
 def _reconcile_pending_entry_fills(
     engines: list[BaseStrategyEngine],
-    broker: OpenAlgoBroker,
+    broker: AngelOneBroker,
     trading_day: date,
 ) -> None:
     """Promote broker-filled pending entries before the next tick is handled."""
@@ -1262,7 +1269,7 @@ def _seconds_until_market_open(cfg: StrategyConfig, now: Optional[datetime] = No
 
 
 def _normalize_history_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Convert an OpenAlgo history DataFrame into canonical columns."""
+    """Convert an Angel One history DataFrame into canonical columns."""
     out = df.copy()
     if isinstance(out.index, pd.DatetimeIndex):
         index_name = out.index.name or "datetime"
@@ -1323,7 +1330,7 @@ def _strike_offsets(max_steps: int = 8) -> list[int]:
 
 
 def _resolve_option_pair_history(
-    broker: OpenAlgoBroker,
+    broker: AngelOneBroker,
     ce_symbol: str,
     pe_symbol: str,
     exchange: str,
@@ -1370,6 +1377,53 @@ def _resolve_option_pair_history(
 
 
 class _LivePositionCandleSupport:
+    def _init_live_history_cache(self) -> None:
+        self._option_history_cache = {}
+        self._option_history_cache_day = datetime.now().date()
+
+    def _fetch_cached_option_history(self, symbol: str) -> pd.DataFrame:
+        today = datetime.now().date()
+        if getattr(self, "_option_history_cache_day", None) != today:
+            self._init_live_history_cache()
+        cached = self._option_history_cache.get(symbol)
+        start = today if cached is not None else today - timedelta(days=self.lookback_days)
+        raw = self.broker.fetch_history(
+            symbol=symbol,
+            exchange=self.cfg.exchange_options,
+            interval=f"{self.cfg.timeframe_minutes}m",
+            start_date=start.strftime("%Y-%m-%d"),
+            end_date=today.strftime("%Y-%m-%d"),
+        )
+        fresh = _normalize_history_df(raw)
+        if fresh.empty:
+            raise RuntimeError(f"No history data for {symbol}")
+        merged = pd.concat([cached, fresh], ignore_index=True) if cached is not None else fresh
+        merged = merged.drop_duplicates(subset="datetime", keep="last").sort_values("datetime").reset_index(drop=True)
+        self._option_history_cache[symbol] = merged
+        return merged.copy()
+
+    def _fetch_option_history_with_retry(self, symbol: str) -> pd.DataFrame:
+        for attempt, delay in enumerate((5, 15, None)):
+            try:
+                data = self._fetch_option_history(symbol)
+                if data.empty:
+                    raise RuntimeError(f"Empty option history for {symbol}")
+                return data
+            except Exception as exc:
+                message = str(exc).lower().replace("-", " ")
+                rate_limited = any(marker in message for marker in (
+                    "429", "rate limit", "too many requests", "throttl", "rate exceeded",
+                ))
+                if delay is None or rate_limited:
+                    raise
+                logger.warning(
+                    "option history retry %s/2 for %s in %ss: %s",
+                    attempt + 1, symbol, delay, exc,
+                )
+                if self._wait_with_countdown(delay, "History retry"):
+                    return pd.DataFrame()
+        return pd.DataFrame()
+
     def _init_live_position_candles(self) -> None:
         self._live_position_candles: dict[tuple[int, str], dict[str, object]] = {}
         self._live_position_bars: set[tuple[int, str, datetime]] = set()
@@ -1546,12 +1600,12 @@ class _LivePositionCandleSupport:
 
 
 class LiveFeedRunner(_LivePositionCandleSupport):
-    """Polls OpenAlgo history at candle boundaries and drives the engine."""
+    """Polls Angel One history at candle boundaries and drives the engine."""
 
     def __init__(
         self,
         engine: BaseStrategyEngine,
-        broker: OpenAlgoBroker,
+        broker: AngelOneBroker,
         cfg: StrategyConfig,
         lookback_days: int = 5,
         poll_slack_seconds: int = 5,
@@ -1638,17 +1692,7 @@ class LiveFeedRunner(_LivePositionCandleSupport):
 
     def _fetch_option_history(self, option_symbol: str) -> pd.DataFrame:
         today = datetime.now().date()
-        start = (today - timedelta(days=self.lookback_days)).strftime("%Y-%m-%d")
-        end = today.strftime("%Y-%m-%d")
-        interval = f"{self.cfg.timeframe_minutes}m"
-        raw = self.broker.fetch_history(
-            symbol=option_symbol,
-            exchange=self.cfg.exchange_options,
-            interval=interval,
-            start_date=start,
-            end_date=end,
-        )
-        base = _normalize_history_df(raw)
+        base = self._fetch_cached_option_history(option_symbol)
         if base.empty:
             return base
         base = add_indicators(base.reset_index(drop=True), self.cfg)
@@ -1795,7 +1839,7 @@ class LiveFeedRunner(_LivePositionCandleSupport):
             if not symbol:
                 continue
             try:
-                data = self._fetch_option_history(symbol)
+                data = self._fetch_option_history_with_retry(symbol)
                 data = _attach_spot_ema_context(data, spot_data)
             except Exception as exc:
                 logger.warning("history fetch failed for %s %s: %s", side, symbol, exc)
@@ -1995,7 +2039,7 @@ class LiveFeedRunner(_LivePositionCandleSupport):
                     f"SL={pending.option_stop_level:.2f} qty={pending.quantity}"
                 )
             elif side_state.order_submission_uncertain:
-                lines.append("│     Trade: ORDER UNCERTAIN - reconcile OpenAlgo before retry")
+                lines.append("│     Trade: ORDER UNCERTAIN - reconcile with Angel One before retry")
             else:
                 lines.append("│     Trade: FLAT")
             return "\n".join(lines)
@@ -2093,7 +2137,7 @@ class MultiEngineLiveFeedRunner(_LivePositionCandleSupport):
     def __init__(
         self,
         engines: list[tuple[str, BaseStrategyEngine]],
-        broker: OpenAlgoBroker,
+        broker: AngelOneBroker,
         cfg: StrategyConfig,
         lookback_days: int = 5,
         poll_slack_seconds: int = 5,
@@ -2239,17 +2283,7 @@ class MultiEngineLiveFeedRunner(_LivePositionCandleSupport):
 
     def _fetch_option_history(self, option_symbol: str) -> pd.DataFrame:
         today = datetime.now().date()
-        start = (today - timedelta(days=self.lookback_days)).strftime("%Y-%m-%d")
-        end = today.strftime("%Y-%m-%d")
-        interval = f"{self.cfg.timeframe_minutes}m"
-        raw = self.broker.fetch_history(
-            symbol=option_symbol,
-            exchange=self.cfg.exchange_options,
-            interval=interval,
-            start_date=start,
-            end_date=end,
-        )
-        base = _normalize_history_df(raw)
+        base = self._fetch_cached_option_history(option_symbol)
         if base.empty:
             return base
         base = add_indicators(base.reset_index(drop=True), self.cfg)
@@ -2385,7 +2419,7 @@ class MultiEngineLiveFeedRunner(_LivePositionCandleSupport):
             if not symbol:
                 continue
             try:
-                data = self._fetch_option_history(symbol)
+                data = self._fetch_option_history_with_retry(symbol)
                 data = _attach_spot_ema_context(data, spot_data)
             except Exception as exc:
                 logger.warning("history fetch failed for %s %s: %s", side, symbol, exc)
@@ -2585,7 +2619,7 @@ class MultiEngineLiveFeedRunner(_LivePositionCandleSupport):
 
 
 def _fetch_history_df(
-    broker: OpenAlgoBroker,
+    broker: AngelOneBroker,
     symbol: str,
     exchange: str,
     interval: str,
@@ -2672,15 +2706,7 @@ def run_historical_replay(
     verbose: bool = False,
     verbose_csv_path: Optional[str] = None,
 ) -> None:
-    api_key = os.getenv("OPENALGO_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENALGO_API_KEY not set (check .env)")
-    host = (
-        os.getenv("OPENALGO_HOST")
-        or os.getenv("OPENALGO_URL")
-        or "http://127.0.0.1:5002"
-    )
-    history_broker = OpenAlgoBroker(api_key=api_key, host=host, dry_run=True)
+    history_broker = AngelOneBroker(dry_run=True)
 
     interval = f"{cfg.timeframe_minutes}m"
     logger.info(
@@ -2942,15 +2968,7 @@ def run_multi_historical_replay(
     verbose_csv_path: Optional[str] = None,
 ) -> None:
     """Run multiple independent engines over the same historical data (single fetch)."""
-    api_key = os.getenv("OPENALGO_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENALGO_API_KEY not set (check .env)")
-    host = (
-        os.getenv("OPENALGO_HOST")
-        or os.getenv("OPENALGO_URL")
-        or "http://127.0.0.1:5002"
-    )
-    history_broker = OpenAlgoBroker(api_key=api_key, host=host, dry_run=True)
+    history_broker = AngelOneBroker(dry_run=True)
 
     interval = f"{cfg.timeframe_minutes}m"
     spot_df = _fetch_history_df(

@@ -108,10 +108,10 @@ const ToastItem: React.FC<{
   }
 
   const bgMap = {
-    success: 'bg-green-900/40 border-green-500/30 backdrop-blur-lg',
-    error: 'bg-red-900/40 border-red-500/30 backdrop-blur-lg',
-    warning: 'bg-yellow-900/40 border-yellow-500/30 backdrop-blur-lg',
-    info: 'bg-blue-900/40 border-blue-500/30 backdrop-blur-lg',
+    success: 'bg-bg-surface border-green-500/30',
+    error: 'bg-bg-surface border-red-500/30',
+    warning: 'bg-bg-surface border-yellow-500/30',
+    info: 'bg-bg-surface border-blue-500/30',
   }
 
   return (

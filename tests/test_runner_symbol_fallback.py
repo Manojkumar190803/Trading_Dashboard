@@ -92,6 +92,46 @@ def test_live_option_history_backfills_once_then_refreshes_today(monkeypatch, ru
     assert second["close"].tolist() == [101.5, 102.5]
 
 
+@pytest.mark.parametrize("runner_type", [runner.LiveFeedRunner, runner.MultiEngineLiveFeedRunner])
+def test_option_history_retries_failed_fetch_without_waiting_next_candle(runner_type):
+    live_runner = runner_type.__new__(runner_type)
+    responses = [RuntimeError("No data available"), pd.DataFrame(), _sample_df()]
+    waits = []
+
+    def fetch(symbol):
+        response = responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    live_runner._fetch_option_history = fetch
+    live_runner._wait_with_countdown = lambda seconds, label: waits.append(seconds) or False
+
+    result = live_runner._fetch_option_history_with_retry("PE")
+
+    assert result.equals(_sample_df())
+    assert waits == [5, 15]
+    assert responses == []
+
+
+@pytest.mark.parametrize("error", ["429 Too many requests", "No data available"])
+def test_option_history_retries_are_bounded(error):
+    live_runner = runner.LiveFeedRunner.__new__(runner.LiveFeedRunner)
+    calls = []
+
+    def fetch(symbol):
+        calls.append(symbol)
+        raise RuntimeError(error)
+
+    live_runner._fetch_option_history = fetch
+    live_runner._wait_with_countdown = lambda seconds, label: False
+
+    with pytest.raises(RuntimeError, match=error):
+        live_runner._fetch_option_history_with_retry("PE")
+
+    assert len(calls) == (1 if "429" in error else 3)
+
+
 def test_normalize_history_drops_invalid_ohlc_rows_and_fills_volume():
     raw = pd.DataFrame(
         {
@@ -160,8 +200,7 @@ def test_hd_replay_fetches_and_processes_only_the_available_option_side(monkeypa
         def _side_state(self, side):
             return self.state.ce if side == "CE" else self.state.pe
 
-    monkeypatch.setenv("OPENALGO_API_KEY", "test-key")
-    monkeypatch.setattr(runner, "OpenAlgoBroker", ReplayHistoryBroker)
+    monkeypatch.setattr(runner, "AngelOneBroker", ReplayHistoryBroker)
     monkeypatch.setattr(runner, "HistoricalReplayBroker", lambda: SimpleNamespace(set_current_bar=lambda *args: None))
     monkeypatch.setattr(runner, "BaseStrategyEngine", ReplayEngine)
     monkeypatch.setattr(runner, "_restore_atm_lock_from_alerts", lambda *args: True)
@@ -246,6 +285,42 @@ def test_position_reconciliation_clears_local_position_when_broker_is_flat():
     runner._clear_positions_missing_from_broker([engine], broker)
 
     assert engine.state.ce.position is None
+
+
+def test_filled_protective_stop_counts_toward_daily_cap_and_blocks_entry(
+    monkeypatch,
+    tmp_path,
+):
+    count_file = tmp_path / "sl_hits.json"
+    count_file.write_text('{"count": 1}', encoding="utf-8")
+    monkeypatch.setenv("SHARED_SL_COUNT_FILE", str(count_file))
+
+    engine = _engine_with_position()
+    engine.risk.max_sl_per_day = 2
+    engine.state.ce.position.protective_stop_order_id = "FILLED-SL"
+    broker = PositionBookBroker([])
+    monkeypatch.setattr(
+        broker,
+        "get_order_status",
+        lambda order_id: {"order_status": "complete", "average_price": 119.5},
+    )
+
+    runner._clear_positions_missing_from_broker([engine], broker)
+
+    assert engine.state.ce.position is None
+    assert engine.state.sl_hits_today == 2
+    assert engine.total_hard_sl_hits == 1
+
+    engine.state.ce.option_symbol = "NIFTY08SEP2623950CE"
+    engine.place_pending_entry(
+        "CE",
+        engine.state.ce,
+        datetime(2026, 9, 4, 12, 0),
+        pd.Series({}),
+    )
+
+    assert engine.state.ce.pending_entry is None
+    assert any("daily SL cap (2/2)" in alert.message for alert in engine.alerts)
 
 
 def test_position_reconciliation_preserves_local_position_when_book_unavailable():

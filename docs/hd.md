@@ -158,8 +158,8 @@ END OF FRD V3.4
     API and starts one child process for each active supported strategy
     instrument (21EMA, HD, CD, TC, 2BC, or BO). A filesystem lock prevents a
     second manager using the shared logs volume from starting duplicate workers.
-  - HD uses its own ATM-lock file, daily hard-stop counter, and OpenAlgo
-    strategy tag. HD position/order recovery must not claim or cancel EMA21
+  - HD uses its own ATM-lock file, daily hard-stop counter, and
+    strategy identity. HD position/order recovery must not claim or cancel EMA21
     orders for the same option symbol.
   - The Logs dashboard reads the per-strategy ATM-lock file to show the
     selected contract side(s) and strike. Setup-status rows must use the

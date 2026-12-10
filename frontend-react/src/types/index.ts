@@ -51,7 +51,6 @@ export interface DashboardMetrics {
   active_trades: number
   engine_status: 'running' | 'paused' | 'stopped'
   last_update: string
-  openalgo_mode?: 'live' | 'analyzer'
 }
 
 export interface Order {

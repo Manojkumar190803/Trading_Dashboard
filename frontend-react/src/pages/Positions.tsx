@@ -164,7 +164,8 @@ const areTickPropsEqual = (prevProps: any, nextProps: any) => {
   return (
     p.symbol === n.symbol &&
     p.price === n.price &&
-    p.quantity === n.quantity
+    p.quantity === n.quantity &&
+    p.timestamp === n.timestamp
   )
 }
 
@@ -178,8 +179,8 @@ const LiveTickCard = memo(
             {tick.symbol}
           </p>
           <div className="flex items-center gap-1">
-            <div className="w-2 h-2 rounded-full bg-text-tertiary" />
-            <span className="text-xs text-text-tertiary font-semibold">SNAPSHOT</span>
+            <div className="w-2 h-2 rounded-full bg-emerald-400" />
+            <span className="text-xs text-text-tertiary font-semibold">STREAM</span>
           </div>
         </div>
         <div className="border-t border-bg-tertiary pt-2">
@@ -205,8 +206,8 @@ LiveTickCard.displayName = 'LiveTickCard'
 
 const Positions: React.FC = () => {
   const { data: accountData, isLoading: dataLoading, lastUpdated } = useRealAccountData(true, {
-    refreshInterval: 60000,
-    subscribeToStream: false,
+    refreshInterval: 5000,
+    subscribeToStream: true,
   })
   const { data: testActivity, isLoading: testLoading } = useTestTradingActivity()
   const currentTime = useCurrentTime()
@@ -239,7 +240,7 @@ const Positions: React.FC = () => {
     }
 
     void fetchStrategyStatus()
-    const intervalId = window.setInterval(() => void fetchStrategyStatus(), 60000)
+    const intervalId = window.setInterval(() => void fetchStrategyStatus(), 5000)
     return () => {
       isMounted = false
       window.clearInterval(intervalId)
@@ -272,7 +273,7 @@ const Positions: React.FC = () => {
     // Create a key from actual position data (symbol + quantity)
     // This only changes when positions actually change, not on every poll
     return accountData.positions
-      .map((p: any) => `${p.symbol}:${p.quantity}:${p.pnl}`)
+      .map((p: any) => `${p.symbol}:${p.quantity}:${p.average_price}:${p.ltp}:${p.pnl}:${p.pnlpercent}`)
       .join('|')
   }, [accountData?.positions])
 
@@ -341,7 +342,7 @@ const Positions: React.FC = () => {
           symbol: p.symbol,
           price: parseFloat(p.ltp || 0),
           quantity: parseFloat(p.quantity || 0),
-          timestamp: new Date().toISOString(),
+          timestamp: lastUpdated,
         }))
       : []
 
@@ -354,7 +355,7 @@ const Positions: React.FC = () => {
       triggeredPositions: triggered,
       liveTickFeed: activeTicks,
     }
-  }, [positionDataKey, orderDataKey]) // Recompute when positions or protective orders change
+  }, [positionDataKey, orderDataKey, lastUpdated]) // Recompute when positions or protective orders change
 
   return (
     <div className="space-y-8">

@@ -1,123 +1,49 @@
-version: '3.8'
-
-x-common-variables: &common-variables
-  TZ: Asia/Kolkata
-  PYTHONUNBUFFERED: "1"
-  PYTHONDONTWRITEBYTECODE: "1"
-
-x-common-environment: &common-environment
-  <<: *common-variables
-  OPENALGO_HOST: ${OPENALGO_DOCKER_HOST:-http://host.docker.internal:5002}
-  OPENALGO_WS_URL: ws://host.docker.internal:8766
-  WEBSOCKET_HOST: host.docker.internal
-  WEBSOCKET_PORT: "8766"
-
-x-live-defaults: &live-defaults
-  build: .
-  restart: always
-  env_file: .env
-  extra_hosts:
-    - "host.docker.internal:host-gateway"
-  environment:
-    <<: *common-environment
-    STRATEGY: ema21
-    MODE: live
-  volumes:
-    - ./logs:/app/logs
-    - ./data:/app/data
-
 services:
-  # React Dashboard (Node.js Dev Server)
-  react_dashboard:
-    build:
-      context: .
-      dockerfile: Dockerfile.react
-    container_name: react_dashboard
+  trading_platform:
+    build: .
+    container_name: trading_platform
     labels:
-      com.openalgo.display-name: "React Trading Dashboard"
-    ports:
-      - "3000:3000"
-      - "4000:4000"
+      com.openalgo.display-name: "Trading Strategy Platform"
+    init: true
     restart: unless-stopped
-    volumes:
-      - ./frontend-react/src:/app/src
-      - ./frontend-react/public:/app/public
-      - ./logs:/app/logs
-    environment:
-      <<: *common-variables
-      VITE_APP_TITLE: "Trading Strategy Dashboard"
-      VITE_LOGS_DIR: "/logs"
-      LOGS_DIR: "/app/logs"
-      API_TARGET: http://strategy_worker:5003
-      NODE_ENV: development
-    depends_on:
-      strategy_worker:
-        condition: service_started
-    healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:3000"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-
-  # Strategy Worker (Core Engine)
-  strategy_worker:
-    <<: *live-defaults
-    container_name: strategy_worker
-    labels:
-      com.openalgo.display-name: "Strategy background worker"
-    ports:
-      - "5003:5003"
-    environment:
-      <<: *common-environment
-      STRATEGY: ${STRATEGY:-ema21}
-      MODE: ${MODE:-live}
-      BACKGROUND_WORKER_ENABLED: "true"
-    volumes:
-      - ./logs:/app/logs
-      - ./data:/app/data
-
-  # One manager owns all supported active dashboard strategies.
-  strategy_daemon:
-    <<: *live-defaults
-    container_name: strategy_daemon
-    labels:
-      com.openalgo.display-name: "Strategy manager"
-    command: ["python3", "strategy_daemon.py"]
-    environment:
-      <<: *common-environment
-      MODE: live
-      STRATEGY_FILTER: "21EMA,EMA21,HD,CD,TC,2BC,BO"
-      STRATEGY_DASHBOARD_API_URL: http://strategy_worker:5003/api/instruments
-      LOGS_DIR: /app/logs
-    depends_on:
-      strategy_worker:
-        condition: service_started
-
-  # Dashboard Data Exporter (syncs the configured OpenAlgo broker account to React)
-  dashboard_exporter:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: dashboard_exporter
-    labels:
-      com.openalgo.display-name: "Dashboard Data Exporter"
-    restart: unless-stopped
+    stop_grace_period: 60s
     env_file: .env
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      <<: *common-environment
-      STRATEGY_MODE: ${STRATEGY_MODE:-analyzer}
-      OPENALGO_WS_URL: ws://host.docker.internal:5005
-      EXPORT_INTERVAL: "120"
-      ACTIVE_EXPORT_INTERVAL: "30"
+      TZ: Asia/Kolkata
       PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      STRATEGY: ${STRATEGY:-ema21}
+      MODE: ${MODE:-live}
+      STRATEGY_FILTER: "21EMA,EMA21,HD,CD,TC,2BC,BO"
+      STRATEGY_DASHBOARD_API_URL: http://127.0.0.1:5003/api/instruments
+      EXPORT_INTERVAL: "30"
+      ANGEL_SESSION_FILE: /app/session/.angel_session.json
+      ACTIVE_EXPORT_INTERVAL: "30"
+      VITE_APP_TITLE: "Trading Strategy Dashboard"
+      VITE_LOGS_DIR: "/logs"
+      LOGS_DIR: "/app/logs"
+      API_TARGET: http://127.0.0.1:5003
+      BACKEND_URL: http://127.0.0.1:5003
+      NODE_ENV: development
+    ports:
+      - "${DASHBOARD_HOST_PORT:-3005}:3000"
+      - "4000:4000"
+      - "5003:5003"
     volumes:
       - ./logs:/app/logs
       - ./data:/app/data
-    command: python3 export_dashboard_data.py both 120
-    depends_on:
-      - strategy_worker
+      - ./frontend-react/src:/app/frontend-react/src
+      - angel_session:/app/session
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/ >/dev/null && curl -sS -o /dev/null http://127.0.0.1:4000/ && curl -fsS http://127.0.0.1:5003/api/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  angel_session:
 
 networks:
   default:

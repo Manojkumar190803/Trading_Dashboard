@@ -1,4 +1,4 @@
-"""Fetch account data from the broker connected to OpenAlgo for dashboard display."""
+"""Fetch account data directly from Angel One for dashboard display."""
 
 import json
 import logging
@@ -8,12 +8,18 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
-import requests
 from dotenv import load_dotenv
 
 from core import db_sync
+from core.angel_client import (
+    AngelOneClient,
+    normalize_order_book,
+    normalize_position,
+)
 
 logger = logging.getLogger("core.dashboard_data")
+
+BROKER_NAME = "angel"
 
 
 def _extract_daily_pnl_snapshot_data(
@@ -121,97 +127,77 @@ def _write_daily_pnl_snapshot(
 
 
 class DashboardDataProvider:
-    """Fetches and caches real account data for React dashboard."""
+    """Fetches and caches real Angel One account data for the React dashboard."""
 
-    def __init__(self, api_key: str, host: str, strategy_tag: str = "HD_Strategy"):
-        """Initialize with OpenAlgo credentials."""
-        if not api_key or not api_key.strip() or "YOUR_" in api_key.upper():
-            raise RuntimeError("OPENALGO_API_KEY is missing or is still a placeholder.")
-        if not host or not host.strip():
-            raise RuntimeError("OPENALGO_HOST is missing.")
+    def __init__(self, client: AngelOneClient, strategy_tag: str = "HD_Strategy"):
+        self.client = client
+        self.strategy_tag = strategy_tag
+        self._snapshot_lock = threading.Lock()
 
-        try:
-            from openalgo import api  # type: ignore
-            self.api_key = api_key.strip()
-            self.host = host.strip().rstrip("/")
-            self.client = api(api_key=self.api_key, host=self.host)
-            self.strategy_tag = strategy_tag
-            self._snapshot_lock = threading.Lock()
-        except ImportError as exc:
-            raise RuntimeError(
-                "openalgo package not installed. Install it with `pip install openalgo`."
-            ) from exc
+    @classmethod
+    def from_env(cls, strategy_tag: str = "HD_Strategy") -> "DashboardDataProvider":
+        return cls(AngelOneClient.from_env(), strategy_tag)
 
     def get_account_summary(self) -> dict:
-        """Fetch account summary with balance, P&L, positions, and mode."""
+        """Fetch account summary with balance, P&L, positions, and orders."""
         try:
             positions = self._fetch_positions()
             data = {
                 "timestamp": datetime.now().isoformat(),
-                "mode": self._detect_mode(positions),  # Get current OpenAlgo mode
+                "mode": "live",
                 "positions": positions,
                 "orders": self._fetch_orders(),
                 "account": self._fetch_account_info(),
             }
-            data["account"]["broker_name"] = self._fetch_broker_name()
+            data["account"].update(self._pnl_from_positions(positions))
+            data["account"]["broker_name"] = BROKER_NAME
             return data
         except Exception as e:
-            logger.exception("Error fetching OpenAlgo account data")
-            raise RuntimeError("Could not fetch account data from OpenAlgo.") from e
+            logger.exception("Error fetching Angel One account data")
+            raise RuntimeError("Could not fetch account data from Angel One.") from e
 
-    def _fetch_broker_name(self) -> Optional[str]:
-        """Get the active broker identifier from OpenAlgo's authenticated ping."""
-        try:
-            response = requests.post(
-                f"{self.host}/api/v1/ping",
-                json={"apikey": self.api_key},
-                timeout=10,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            broker = payload.get("data", {}).get("broker") if isinstance(payload, dict) else None
-            if payload.get("status") != "success" or not isinstance(broker, str) or not broker.strip():
-                raise ValueError("OpenAlgo ping response did not include a broker name.")
-            return broker.strip()
-        except (requests.RequestException, ValueError, AttributeError) as exc:
-            logger.error("Could not determine the broker connected to OpenAlgo: %s", exc)
-            return None
+    @staticmethod
+    def _pnl_from_positions(positions: list[dict]) -> dict:
+        """Split P&L into booked (closed rows) and open (live rows) from the position book.
+
+        Angel One's funds endpoint can report 0.00 for both while the position
+        book already shows booked profit, so the position book is the source.
+        """
+        realized = unrealized = 0.0
+        for position in positions:
+            pnl = float(position.get("pnl") or 0)
+            if position.get("quantity"):
+                unrealized += pnl
+            else:
+                realized += pnl
+        return {
+            "m2mrealized": realized,
+            "realized_pnl": realized,
+            "m2munrealized": unrealized,
+            "mtm": unrealized,
+            "pnl": unrealized,
+        }
 
     def _fetch_positions(self) -> list[dict]:
-        """Fetch open positions from OpenAlgo."""
         try:
-            resp = self.client.positionbook()
-            if not isinstance(resp, dict) or "data" not in resp:
-                raise RuntimeError("OpenAlgo returned an invalid position-book response.")
-            return resp["data"]
+            return [normalize_position(position) for position in self.client.positions()]
         except Exception as e:
-            logger.exception("Error fetching positions from OpenAlgo")
-            raise RuntimeError("Could not fetch positions from OpenAlgo.") from e
+            logger.exception("Error fetching positions from Angel One")
+            raise RuntimeError("Could not fetch positions from Angel One.") from e
 
-    def _fetch_orders(self) -> list[dict]:
-        """Fetch order book from OpenAlgo."""
+    def _fetch_orders(self) -> dict:
         try:
-            resp = self.client.orderbook()
-            if not isinstance(resp, dict) or "data" not in resp:
-                raise RuntimeError("OpenAlgo returned an invalid order-book response.")
-            return resp["data"]
+            return normalize_order_book(self.client.order_book())
         except Exception as e:
-            logger.exception("Error fetching orders from OpenAlgo")
-            raise RuntimeError("Could not fetch orders from OpenAlgo.") from e
+            logger.exception("Error fetching orders from Angel One")
+            raise RuntimeError("Could not fetch orders from Angel One.") from e
 
     def _fetch_account_info(self) -> dict:
-        """Fetch account balance and margin info from OpenAlgo and normalize field names."""
+        """Fetch account balance and margin info and normalize field names."""
         try:
-            resp = self.client.funds()
-            if not isinstance(resp, dict) or "data" not in resp:
-                raise RuntimeError("OpenAlgo returned an invalid funds response.")
-            data = resp["data"]
-            if isinstance(data, list):
-                if not data:
-                    raise RuntimeError("OpenAlgo returned an empty funds response.")
-                data = data[0]
+            data = self.client.funds()
             if not isinstance(data, dict):
-                raise RuntimeError("OpenAlgo returned invalid funds data.")
+                raise RuntimeError("Angel One returned invalid funds data.")
 
             available_cash = self._first_value(
                 data,
@@ -224,7 +210,7 @@ class DashboardDataProvider:
                 "cash",
             )
             if available_cash is None:
-                raise RuntimeError("OpenAlgo funds response contains no available balance.")
+                raise RuntimeError("Angel One funds response contains no available balance.")
             cash = self._safe_float(available_cash)
             unrealized_pnl = self._safe_float(
                 self._first_value(data, "m2munrealized", "m2mUnrealized", "mtm", "pnl")
@@ -248,51 +234,12 @@ class DashboardDataProvider:
                 "m2mrealized": realized_pnl,
                 "used_margin": used_margin,
                 "utiliseddebits": used_margin,
-                "source": "openalgo",
+                "source": "angelone",
             })
             return normalized
         except Exception as e:
-            logger.exception("Error fetching funds from OpenAlgo")
-            raise RuntimeError("Could not fetch funds from OpenAlgo.") from e
-
-    def _detect_mode(self, positions: Optional[list[dict]] = None) -> str:
-        """Detect OpenAlgo current mode (live or analyzer).
-        
-        Returns 'live' if real account/trades are being used, 'analyzer' if in analysis mode.
-        Checks environment variables and account state to determine mode.
-        """
-        import os
-        
-        # Check environment variable first (highest priority)
-        mode_env = os.getenv("OPENALGO_MODE", "").lower().strip()
-        if mode_env in ("live", "analyzer"):
-            return mode_env
-        
-        # Check for strategy mode (run_strategy.py --mode)
-        strategy_mode = os.getenv("STRATEGY_MODE", "").lower().strip()
-        if strategy_mode in ("live", "paper", "backtest", "smoke"):
-            # Map strategy modes to analyzer/live
-            if strategy_mode == "live":
-                return "live"
-            else:
-                return "analyzer"
-        
-        # Check for dry_run flag
-        dry_run = os.getenv("DRY_RUN", "").lower().strip()
-        if dry_run in ("true", "1", "yes"):
-            return "analyzer"
-        
-        # Try to infer from account data (check if positions/trades exist)
-        try:
-            positions = positions if positions is not None else self._fetch_positions()
-            if positions and len(positions) > 0:
-                # Has active positions, likely live mode
-                return "live"
-        except Exception:
-            pass
-        
-        # Default to analyzer mode (safe default)
-        return "analyzer"
+            logger.exception("Error fetching funds from Angel One")
+            raise RuntimeError("Could not fetch funds from Angel One.") from e
 
     def _safe_float(self, value) -> float:
         """Safely convert value to float, handling strings and None."""
@@ -386,32 +333,12 @@ class DashboardDataProvider:
         return True
 
 
-def export_dashboard_data(mode: str = "analyzer") -> dict:
-    """
-    Export dashboard data based on mode.
-    
-    Args:
-        mode: Retained for compatibility; all dashboard account data now comes from OpenAlgo.
-    
-    Returns:
-        Dictionary with exported file paths
-    """
-    result = {}
-
+def export_dashboard_data() -> dict:
+    """Write one dashboard snapshot from Angel One and return the written path."""
     load_dotenv(Path(__file__).parent.parent / ".env")
-    logger.debug("Export requested with compatibility mode %s; using OpenAlgo.", mode)
-    api_key = os.getenv("OPENALGO_API_KEY", "")
-    host = os.getenv("OPENALGO_HOST", "http://127.0.0.1:5002")
-    dashboard_provider = DashboardDataProvider(api_key, host)
-    dashboard_path = dashboard_provider.write_dashboard_json()
-    result["dashboard_data"] = dashboard_path
-
-    return result
+    dashboard_provider = DashboardDataProvider.from_env()
+    return {"dashboard_data": dashboard_provider.write_dashboard_json()}
 
 
-if __name__ == "__main__":
-    import sys
-
-    mode = sys.argv[1] if len(sys.argv) > 1 else "analyzer"
-    result = export_dashboard_data(mode)
-    print(json.dumps(result, indent=2))
+if __name__ == "__main__":  # pragma: no cover
+    print(json.dumps(export_dashboard_data(), indent=2))

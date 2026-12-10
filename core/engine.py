@@ -5,6 +5,8 @@ import csv
 import json
 import math
 import os
+import hashlib
+from dataclasses import asdict
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Optional
@@ -574,6 +576,8 @@ class BaseStrategyEngine:
         return 0
 
     def _place_protective_stop(self, side: str, position: Position, ts: datetime) -> None:
+        if position.pending_exit is not None:
+            return
         if self.broker.is_replay:
             return
         stop_level = self._round_option_price(position.option_stop_level)
@@ -695,6 +699,8 @@ class BaseStrategyEngine:
 
     def _refresh_protective_stop(self, side: str, position: Position, ts: datetime) -> None:
         """Modify the existing broker stop after its level or quantity changes."""
+        if position.pending_exit is not None:
+            return
         order_id = position.protective_stop_order_id
         if not order_id:
             self._record_alert(
@@ -746,11 +752,66 @@ class BaseStrategyEngine:
             pnl += (option_ltp - self._pnl_entry_price(pos)) * pos.quantity
         return pnl
 
+    def _exit_intent_path(self, pos: Position) -> Path:
+        identity = "|".join((
+            os.getenv("INSTRUMENT_ID", "default"), self.strategy_name,
+            pos.option_symbol, str(pos.entry_time.date()),
+        ))
+        key = hashlib.sha256(identity.encode()).hexdigest()[:24]
+        return Path(os.getenv("LOGS_DIR", "logs")) / f"pending_exit_{key}.json"
+
+    def _persist_exit_intent(self, pos: Position) -> None:
+        if not self.persist_alerts:
+            return
+        path = self._exit_intent_path(pos)
+        if pos.pending_exit is None:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps({
+            "entry_price": pos.entry_price,
+            "protective_stop_order_id": pos.protective_stop_order_id,
+            "pending_exit": asdict(pos.pending_exit),
+        }, default=lambda value: value.isoformat()), encoding="utf-8")
+        os.replace(temporary, path)
+
+    def _restore_exit_intent(self, pos: Position) -> None:
+        if not self.persist_alerts:
+            return
+        path = self._exit_intent_path(pos)
+        if not path.exists():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not math.isclose(float(payload["entry_price"]), pos.entry_price, abs_tol=0.01):
+                raise ValueError("persisted exit entry does not match broker position")
+            pending = payload["pending_exit"]
+            if pending.get("cancel_retry_at"):
+                pending["cancel_retry_at"] = datetime.fromisoformat(pending["cancel_retry_at"])
+            pos.pending_exit = PendingExit(**pending)
+            if pos.pending_exit.phase not in {"cancelling_stop", "submitted", "submission_uncertain"}:
+                raise ValueError("unknown pending exit phase")
+            pos.protective_stop_order_id = payload.get("protective_stop_order_id")
+            pos.progress_status = f"Recovered exit - {pos.pending_exit.phase}"
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            pos.pending_exit = PendingExit(
+                None, pos.quantity, "Exit recovery requires manual reconciliation", False,
+                pos.entry_price, phase="submission_uncertain",
+            )
+            pos.progress_status = "Exit recovery uncertain - manual reconciliation required"
+            logger.error("Cannot safely recover pending exit for %s: %s", pos.option_symbol, exc)
+
     def _reconcile_exit_order(self, side_state: BaseSideState, ts: datetime) -> bool:
         pos = side_state.position
         if pos is None or pos.pending_exit is None:
             return False
         pending = pos.pending_exit
+        if pending.phase == "cancelling_stop":
+            self._continue_position_exit(
+                side_state, ts, pending.quantity, pending.reason, pending.is_hard_sl,
+            )
+            return True
         if not pending.order_id:
             return True
         try:
@@ -762,6 +823,7 @@ class BaseStrategyEngine:
         if order_status in {"complete", "filled", "executed"}:
             price = float(status.get("average_price") or pending.price)
             pos.pending_exit = None
+            self._persist_exit_intent(pos)
             self._complete_position_exit(
                 side_state, ts, pending.quantity, price, pending.reason, pending.is_hard_sl,
             )
@@ -771,6 +833,7 @@ class BaseStrategyEngine:
                 return True
             filled = min(pending.quantity, max(0, pos.quantity - broker_quantity))
             pos.pending_exit = None
+            self._persist_exit_intent(pos)
             pos.progress_status = "Monitoring position"
             if filled:
                 price = float(status.get("average_price") or pending.price)
@@ -799,6 +862,28 @@ class BaseStrategyEngine:
         if pos is None:
             return
         if self._reconcile_exit_order(side_state, ts):
+            return
+
+        if getattr(self.broker, "requires_position_reconciliation", False):
+            pos.pending_exit = PendingExit(
+                None, min(quantity, pos.quantity), reason, is_hard_sl,
+                float(pos.current_price or pos.entry_price), phase="cancelling_stop",
+            )
+            pos.progress_status = "Exit requested - awaiting protective stop cancellation"
+            self._persist_exit_intent(pos)
+        self._continue_position_exit(side_state, ts, quantity, reason, is_hard_sl, row)
+
+    def _continue_position_exit(
+        self,
+        side_state: BaseSideState,
+        ts: datetime,
+        quantity: int,
+        reason: str,
+        is_hard_sl: bool = False,
+        row: Optional[pd.Series] = None,
+    ) -> None:
+        pos = side_state.position
+        if pos is None:
             return
 
         qty = min(quantity, pos.quantity)
@@ -834,7 +919,16 @@ class BaseStrategyEngine:
         if had_protective_stop:
             protective_order_id = pos.protective_stop_order_id or ""
             try:
-                self.broker.cancel_order(protective_order_id)
+                pending = pos.pending_exit
+                if pending is None or (
+                    not pending.cancellation_requested
+                    and (pending.cancel_retry_at is None or ts >= pending.cancel_retry_at)
+                ):
+                    accepted = self.broker.cancel_order(protective_order_id)
+                    if pending is not None:
+                        pending.cancellation_requested = accepted
+                        pending.cancel_retry_at = ts + timedelta(seconds=15)
+                        self._persist_exit_intent(pos)
                 protective_status = self.broker.get_order_status(protective_order_id)
             except Exception as exc:
                 protective_status = {}
@@ -859,6 +953,10 @@ class BaseStrategyEngine:
                     )
                     return
                 if broker_quantity <= 0:
+                    if not (self._is_hd_strategy() and pos.breakeven_armed):
+                        self._record_hard_sl_hit(ts)
+                    pos.pending_exit = None
+                    self._persist_exit_intent(pos)
                     side_state.position = None
                     if hasattr(side_state, "setup_active"):
                         self.signal_provider.reset_after_entry(side_state)
@@ -879,7 +977,7 @@ class BaseStrategyEngine:
                 )
                 return
 
-            if protective_order_status not in {"cancelled", "rejected", "failed"}:
+            if protective_order_status not in {"cancelled", "canceled", "rejected", "failed"}:
                 self._record_alert(
                     ts,
                     "RISK",
@@ -889,6 +987,7 @@ class BaseStrategyEngine:
                 return
 
             pos.protective_stop_order_id = None
+            self._persist_exit_intent(pos)
             if getattr(self.broker, "requires_position_reconciliation", False):
                 broker_quantity = self._broker_quantity(pos.option_symbol)
                 if broker_quantity is None:
@@ -900,6 +999,8 @@ class BaseStrategyEngine:
                     )
                     return
                 if broker_quantity <= 0:
+                    pos.pending_exit = None
+                    self._persist_exit_intent(pos)
                     side_state.position = None
                     if hasattr(side_state, "setup_active"):
                         self.signal_provider.reset_after_entry(side_state)
@@ -914,6 +1015,9 @@ class BaseStrategyEngine:
                 qty = min(qty, broker_quantity)
 
         exit_ltp = self.broker.get_ltp(pos.option_symbol)
+        if pos.pending_exit is not None:
+            pos.pending_exit.phase = "submission_uncertain"
+            self._persist_exit_intent(pos)
         self._record_alert(
             ts,
             "ORDER",
@@ -925,6 +1029,8 @@ class BaseStrategyEngine:
         except Exception as exc:
             if getattr(self.broker, "requires_position_reconciliation", False):
                 pos.pending_exit = PendingExit(None, qty, reason, is_hard_sl, exit_ltp)
+                pos.pending_exit.phase = "submission_uncertain"
+                self._persist_exit_intent(pos)
                 pos.progress_status = "Exit submission uncertain - manual reconciliation required"
             self._record_alert(
                 ts,
@@ -950,6 +1056,7 @@ class BaseStrategyEngine:
 
         if getattr(self.broker, "requires_position_reconciliation", False):
             pos.pending_exit = PendingExit(exit_order_id, qty, reason, is_hard_sl, exit_ltp)
+            self._persist_exit_intent(pos)
             pos.progress_status = "Exit pending broker fill confirmation"
             self._reconcile_exit_order(side_state, ts)
             return
@@ -1008,15 +1115,18 @@ class BaseStrategyEngine:
             self._place_protective_stop(pos.option_type, pos, ts)
 
         if is_hard_sl:
-            self.state.sl_hits_today = _increment_shared_sl_count(ts.date())
-            self.total_hard_sl_hits += 1
-            if self.state.sl_hits_today >= self.risk.max_sl_per_day:
-                self._record_alert(
-                    ts,
-                    "RISK",
-                    f"Daily SL cap reached ({self.state.sl_hits_today}/"
-                    f"{self.risk.max_sl_per_day}) — no new entries today",
-                )
+            self._record_hard_sl_hit(ts)
+
+    def _record_hard_sl_hit(self, ts: datetime) -> None:
+        self.state.sl_hits_today = _increment_shared_sl_count(ts.date())
+        self.total_hard_sl_hits += 1
+        if self.state.sl_hits_today >= self.risk.max_sl_per_day:
+            self._record_alert(
+                ts,
+                "RISK",
+                f"Daily SL cap reached ({self.state.sl_hits_today}/"
+                f"{self.risk.max_sl_per_day}) — no new entries today",
+            )
 
     def get_status_snapshot(self) -> dict:
         if self.state.trading_day is not None:
@@ -1471,9 +1581,10 @@ class BaseStrategyEngine:
         print(f"│  PE     : {str(pe_symbol or '-'):<47s} │")
         print("└" + "─" * 60 + "┘")
         print()
-        self._record_alert(
-            ts, "ATM_LOCK", f"Strike {strike} | CE={ce_symbol} | PE={pe_symbol}",
-        )
+        lock_message = f"Strike {strike} | CE={ce_symbol} | PE={pe_symbol}"
+        if self._is_hd_strategy():
+            lock_message += f" | checked at {ts:%H:%M}"
+        self._record_alert(ts, "ATM_LOCK", lock_message)
 
     def _select_hd_contracts(
         self,
@@ -1617,7 +1728,7 @@ class BaseStrategyEngine:
             if side_state.order_submission_uncertain:
                 print(
                     f"[TRADE BLOCKED] {side} entry is uncertain for "
-                    f"{side_state.option_symbol}; reconcile OpenAlgo before retry"
+                    f"{side_state.option_symbol}; reconcile with Angel One before retry"
                 )
             return
 
@@ -2299,10 +2410,20 @@ class BaseStrategyEngine:
             )
 
     def monitor_open_position(self, side_state: BaseSideState, row: pd.Series) -> None:
-        """Apply candle-based stop and target logic only during historical replay."""
+        """Check HD live candle stops and replay candle-based stop/target logic."""
         pos = side_state.position
-        if pos is None or not self.broker.is_replay:
+        if pos is None:
             return
+
+        if not self.broker.is_replay:
+            if not self._is_hd_strategy():
+                return
+            candle_time = row["datetime"]
+            entry_time = pos.entry_time
+            candle_time = candle_time.replace(tzinfo=None) if candle_time.tzinfo else candle_time
+            entry_time = entry_time.replace(tzinfo=None) if entry_time.tzinfo else entry_time
+            if candle_time <= entry_time:
+                return
 
         option_low = float(row["low"])
 
@@ -2320,6 +2441,9 @@ class BaseStrategyEngine:
                 is_hard_sl=not trailing_hit,
                 row=row,
             )
+            return
+
+        if not self.broker.is_replay:
             return
 
         self.manage_targets(side_state, row)
@@ -2662,6 +2786,14 @@ class BaseStrategyEngine:
 
         # Delegate signal generation to the strategy provider.
         setup_was_active = getattr(side_state, "setup_active", False)
+        hd_setup_candle_time = (
+            getattr(side_state, "setup_candle_time", None)
+            if self._is_hd_strategy()
+            and getattr(side_state, "setup_pending", False)
+            and side_state.position is None
+            and side_state.pending_entry is None
+            else None
+        )
         if not state_updated:
             self.signal_provider.update_state(side_state, row, prev_row)
         if (
@@ -2671,11 +2803,20 @@ class BaseStrategyEngine:
             and getattr(side_state, "setup_pending", False)
             and getattr(side_state, "setup_candle_time", None) == ts
         ):
+            trend_status = getattr(self.signal_provider, "trend_filter_status", None)
+            trend_passed, trend_message = (
+                trend_status(side, row)
+                if callable(trend_status)
+                else (False, "spot EMA trend filter status unavailable")
+            )
+            current_trend_status = "currently passes" if trend_passed else "currently fails"
             self._record_alert(
                 ts,
                 "SETUP",
-                f"{side} RSI dipped below 20; looking for a strong candle or hammer "
-                f"on {side_state.option_symbol or '-'} at {ts.strftime('%H:%M')}",
+                f"{side} RSI(3) dipped below 20 on {side_state.option_symbol or '-'} "
+                f"at {ts.strftime('%H:%M')}; {trend_message} ({current_trend_status}). "
+                "Waiting for the next candle to be a strong green candle or hammer; "
+                "the EMA trend will be checked again then.",
             )
         if side_state.pending_entry is not None:
             cancellation_reason = self.signal_provider.pending_entry_cancellation_reason(
@@ -2770,6 +2911,30 @@ class BaseStrategyEngine:
 
         signal = self.signal_provider.generate_signal(side, side_state, row, prev_row)
 
+        if (
+            self._is_hd_strategy()
+            and hd_setup_candle_time is not None
+            and signal is Signal.NONE
+            and side_state.position is None
+            and side_state.pending_entry is None
+        ):
+            trend_status = getattr(self.signal_provider, "trend_filter_status", None)
+            _, trend_message = (
+                trend_status(side, row)
+                if callable(trend_status)
+                else (False, "spot EMA trend filter status unavailable")
+            )
+            candle_message = (
+                getattr(side_state, "last_alert_candle_diagnostic", None)
+                or "next candle did not qualify as a strong green candle or hammer"
+            )
+            self._record_alert(
+                ts,
+                "SETUP",
+                f"{side} setup from {hd_setup_candle_time:%H:%M}: "
+                f"{trend_message}; {candle_message}. No trade alert generated.",
+            )
+
         if signal in (Signal.BUY_CE, Signal.BUY_PE):
             # Log signal for dashboard display
             if (
@@ -2791,15 +2956,38 @@ class BaseStrategyEngine:
                 except Exception as e:
                     logger.warning(f"Could not log signal: {e}")
             
-            self._record_alert(
-                ts,
-                "SIGNAL",
-                f"{side} {signal.value} signal at close={float(row['close']):.2f} "
-                f"symbol={side_state.option_symbol or '-'} "
-                f"EMA21={float(row['ema21']):.2f}" if row.get("ema21") is not None and not pd.isna(row.get("ema21"))
-                else f"{side} {signal.value} signal at close={float(row['close']):.2f} "
-                f"symbol={side_state.option_symbol or '-'} EMA21=NA",
-            )
+            if self._is_hd_strategy():
+                trend_status = getattr(self.signal_provider, "trend_filter_status", None)
+                _, trend_message = (
+                    trend_status(side, row)
+                    if callable(trend_status)
+                    else (False, "spot EMA trend filter status unavailable")
+                )
+                candle_message = (
+                    getattr(side_state, "last_alert_candle_diagnostic", None)
+                    or "strong green candle or hammer confirmed"
+                )
+                setup_time = hd_setup_candle_time or getattr(
+                    side_state,
+                    "setup_candle_time",
+                    None,
+                ) or ts
+                signal_message = (
+                    f"{side} HD {signal.value} signal: RSI(3) dip at "
+                    f"{setup_time:%H:%M}; {candle_message}; {trend_message}. "
+                    f"Entry close={float(row['close']):.2f} "
+                    f"symbol={side_state.option_symbol or '-'}"
+                )
+            else:
+                signal_message = (
+                    f"{side} {signal.value} signal at close={float(row['close']):.2f} "
+                    f"symbol={side_state.option_symbol or '-'} "
+                    f"EMA21={float(row['ema21']):.2f}"
+                    if row.get("ema21") is not None and not pd.isna(row.get("ema21"))
+                    else f"{side} {signal.value} signal at close={float(row['close']):.2f} "
+                    f"symbol={side_state.option_symbol or '-'} EMA21=NA"
+                )
+            self._record_alert(ts, "SIGNAL", signal_message)
             had_pending_after_pre_checks = side_state.pending_entry is not None
             self.place_pending_entry(side, side_state, ts, row)
             if side_state.pending_entry is not None and not had_pending_after_pre_checks:

@@ -1,4 +1,4 @@
-# OpenAlgo Buying Setups
+# Option Buying Setups
 
 [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
@@ -23,8 +23,13 @@ Both strategies share the same engine infrastructure: ATM strike locking, VWAP p
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env  # Add your OpenAlgo credentials
+cp .env.example .env  # Add your Angel One credentials
 ```
+
+Set `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_PIN` and `ANGEL_TOTP_SECRET` in
+`.env`. The TOTP secret is the text key shown when you enable TOTP on the
+SmartAPI portal, not the changing 6-digit code. See
+[DOCKER.md](DOCKER.md#angel-one-setup) for where each value comes from.
 
 ---
 
@@ -80,7 +85,7 @@ contracts apply to future signals. If no eligible contract is found within the
 50-step search, HD records a risk alert and does not lock that side.
 
 For forward testing, set an instrument's dashboard execution mode to
-**FORWARD TEST**. It uses live OpenAlgo market data but stores simulated orders,
+**FORWARD TEST**. It uses live Angel One market data but stores simulated orders,
 positions, alerts, and P&L separately; it does not send orders to the broker.
 The dashboard's Forward-Test Signals & Events and position views show that
 activity.
@@ -99,7 +104,7 @@ For a 1-lot position, no partial booking occurs: the lot remains open after
 `1.5R` and is trailed until the active trailing SL is hit. Failed or unavailable
 LTP responses do not trigger a false trailing-stop exit.
 
-For a one-week OpenAlgo historical run using 1-minute closes as the available
+For a one-week Angel One historical run using 1-minute closes as the available
 historical approximation of ticks:
 
 ```bash
@@ -110,7 +115,7 @@ python3 -m scripts.run_opt_buy_930_openalgo_backtest \
 	--txt logs/opt_buy_930_week.txt
 ```
 
-This requires a valid OpenAlgo/Fyers session in `.env`. The historical API
+This requires valid Angel One credentials in `.env`. The historical API
 does not provide true tick replay in this repository, so the output must not
 be treated as equivalent to a tick-accurate backtest.
 
@@ -133,7 +138,7 @@ python3 run_strategy.py --strategy hd,cd,tc --mode live
 
 | Argument | Description | Default |
 |----------|-------------|---------|
-| `--script` | Underlying script: `NIFTY`, `BANKNIFTY`, `SENSEX` (strike step, lot size, option root, exchanges, weekly expiry are discovered from OpenAlgo) | `NIFTY` |
+| `--script` | Underlying script: `NIFTY`, `BANKNIFTY`, `SENSEX` (strike step, lot size, option root, exchanges, weekly expiry are discovered from the Angel One instrument master) | `NIFTY` |
 | `--strategy` | Strategy name(s), comma-separated: `hd`, `cd`, `tc`, `hd,cd,tc` | `hd` |
 | `--mode` | `backtest`, `smoke`, `paper`, `live` | `smoke` |
 | `--start` | Backtest start date (YYYY-MM-DD) | — |
@@ -155,10 +160,15 @@ python3 run_strategy.py --strategy hd,cd,tc --mode live
 ```
 openalgo_buying_setups/
 ├── run_strategy.py         # Unified CLI entry point
+├── export_dashboard_data.py # Angel One account snapshot exporter
+├── container_supervisor.py # Runs all platform processes in one container
 ├── core/
 │   ├── engine.py           # Strategy-agnostic trade engine (entries, exits, TSL)
 │   ├── runner.py           # Live feed + historical replay runners
-│   ├── broker.py           # OpenAlgo broker interface
+│   ├── broker.py           # Angel One broker (orders, quotes, history) and virtual Test broker
+│   ├── angel_client.py     # Angel One login, shared session, REST calls, field mapping
+│   ├── angel_instruments.py # Angel One instrument master (tokens, expiries, lot sizes)
+│   ├── dashboard_data.py   # Account snapshot for the dashboard
 │   ├── indicators.py       # RSI, EMA, VWAP, candle pattern helpers
 │   └── models.py           # Data models (Position, Signal, Config)
 ├── strategies/
@@ -189,7 +199,7 @@ The system now includes PostgreSQL database integration for persistent data stor
 # 3. Docker handles database connection automatically via host.docker.internal
 
 # 4. Check database schema
-docker exec strategy_worker python core/db_migrations.py --info
+docker compose exec trading_platform python core/db_migrations.py --info
 
 # 5. Test API endpoints
 curl http://localhost:5003/api/health
@@ -260,10 +270,11 @@ For dashboard pages, instrument configuration, and the API/data flow, see
 # Database (PostgreSQL)
 DB_URL=postgresql://USER:PASSWORD@host.docker.internal:5432/DATABASE
 
-# OpenAlgo
-OPENALGO_API_KEY=your_api_key
-OPENALGO_HOST=http://127.0.0.1:5002
-OPENALGO_WS_URL=ws://127.0.0.1:8765
+# Angel One (SmartAPI)
+ANGEL_API_KEY=your_smartapi_key
+ANGEL_CLIENT_CODE=your_client_code
+ANGEL_PIN=your_trading_pin
+ANGEL_TOTP_SECRET=your_totp_secret
 STRATEGY_NAME=Strategy
 PRODUCT=MIS
 
@@ -294,13 +305,14 @@ python3 -m pytest tests/ -v
 
 ```bash
 # Start the dashboard-managed services and active instruments.
+# The dashboard is at http://localhost:3005
 docker compose up -d
 
 # Follow logs for all services
 docker compose logs -f
 
 # Follow dashboard-managed strategy processes
-docker compose logs -f strategy_daemon
+docker compose logs -f trading_platform
 
 # Inspect per-instrument process status
 cat logs/strategies_status.json
@@ -311,23 +323,23 @@ docker compose down
 
 ### Dashboard-Managed Docker Trading
 
-In the Compose deployment, `strategy_worker` runs the Flask API only. The
-`strategy_daemon` service polls the API and starts
+In the Compose deployment, the single `trading_platform` container runs the
+Flask API, dashboard, exporter, and strategy daemon. The daemon polls the API and starts
 individual strategy runners for instruments whose dashboard status is
-`ACTIVE`; inactive and archived rows are excluded. Compose clears
-`STRATEGY_FILTER`, so all strategy types are eligible. The worker's image-level
-`SCRIPT` default is not used by this workflow.
+`ACTIVE`; inactive and archived rows are excluded. Compose enables the
+supported dashboard strategy types. The image-level `SCRIPT` default is not
+used by this workflow.
 
 Deactivating an instrument stops its runner on the next five-second daemon poll
 and prevents future strategy signals. It does not cancel an order already at
-OpenAlgo or close a broker position. Manage existing orders/positions at the
+Angel One or close a broker position. Manage existing orders/positions at the
 broker separately.
 
 The API initializes the schema at startup and adds the supported missing
 instrument columns (`entry_cutoff_time`, `max_initial_risk_points`) to existing
 tables without replacing their rows. Instrument API handlers close sessions and
 roll back failed writes to avoid SQLAlchemy pool exhaustion. The React container
-health check probes `127.0.0.1:3000`.
+health check probes the dashboard and Flask API.
 
 See [DOCKER.md](DOCKER.md) for Compose setup and service/data flow, and
 [DASHBOARD.md](DASHBOARD.md) for dashboard pages and instrument configuration.

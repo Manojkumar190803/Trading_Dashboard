@@ -617,7 +617,6 @@ const Logs: React.FC = () => {
               ? contract.strike === sideStrike
               : instrument.strike === '—' || contract.strike === instrument.strike)
             && Boolean(log.candleOhlc)
-            && hasFreshLog(log)
         })
         return {
           instrument,
@@ -689,7 +688,9 @@ const Logs: React.FC = () => {
         </div>
         <div>
           <dt className="text-text-tertiary">Status</dt>
-          <dd className="mt-0.5 font-semibold text-text-primary">{fields.status}</dd>
+          <dd className="mt-0.5 font-semibold text-text-primary">
+            {log && !hasFreshLog(log) ? `STALE · ${fields.status}` : fields.status}
+          </dd>
         </div>
         <div className="col-span-2">
           <dt className="text-text-tertiary">Candle time</dt>
@@ -936,7 +937,7 @@ const Logs: React.FC = () => {
         {/* Status Card */}
         {apiInstruments.length === 0 ? (
           // No instruments configured state
-          <Card className="relative overflow-hidden border border-bg-tertiary/50 bg-gradient-to-br from-bg-tertiary/5 to-transparent">
+          <Card className="relative overflow-hidden border border-bg-tertiary/50">
             <div className="absolute -right-8 -top-8 w-20 h-20 bg-text-secondary/5 rounded-full blur-2xl"></div>
             <div className="relative space-y-2">
               <div className="flex items-center gap-3">
@@ -964,7 +965,7 @@ const Logs: React.FC = () => {
             </div>
           </Card>
         ) : isMarketOpen() ? (
-          <Card className="relative overflow-hidden border border-accent-green/30 bg-gradient-to-br from-accent-green/5 to-transparent">
+          <Card className="relative overflow-hidden border border-accent-green/30">
             <div className="absolute -right-8 -top-8 w-20 h-20 bg-accent-green/10 rounded-full blur-2xl"></div>
             <div className="relative space-y-2">
               <div className="flex items-center gap-3">
@@ -992,7 +993,7 @@ const Logs: React.FC = () => {
             </div>
           </Card>
         ) : (
-          <Card className="relative overflow-hidden border border-accent-yellow/30 bg-gradient-to-br from-accent-yellow/5 to-transparent">
+          <Card className="relative overflow-hidden border border-accent-yellow/30">
             <div className="absolute -right-8 -top-8 w-20 h-20 bg-accent-yellow/10 rounded-full blur-2xl"></div>
             <div className="relative space-y-4">
               <div className="flex items-center gap-3">
@@ -1024,7 +1025,7 @@ const Logs: React.FC = () => {
         {/* Active Symbols Card - Only show when instruments are configured and during market hours */}
         {apiInstruments.length === 0 ? (
           // No instruments state
-          <Card className="relative overflow-hidden border border-bg-tertiary/50 bg-gradient-to-br from-bg-tertiary/5 to-transparent">
+          <Card className="relative overflow-hidden border border-bg-tertiary/50">
             <div className="absolute -right-8 -top-8 w-20 h-20 bg-text-secondary/5 rounded-full blur-2xl"></div>
             <div className="relative space-y-4">
               <div className="flex items-center gap-3">
@@ -1044,7 +1045,7 @@ const Logs: React.FC = () => {
             </div>
           </Card>
         ) : isMarketOpen() ? (
-          <Card className="relative overflow-hidden border border-accent-cyan/30 bg-gradient-to-br from-accent-cyan/5 to-transparent">
+          <Card className="relative overflow-hidden border border-accent-cyan/30">
             <div className="absolute -right-8 -top-8 w-20 h-20 bg-accent-cyan/10 rounded-full blur-2xl"></div>
             <div className="relative space-y-3">
               <div className="flex items-center justify-between gap-3">
@@ -1072,7 +1073,7 @@ const Logs: React.FC = () => {
             </div>
           </Card>
         ) : (
-          <Card className="relative overflow-hidden border border-bg-tertiary/50 bg-gradient-to-br from-bg-tertiary/5 to-transparent">
+          <Card className="relative overflow-hidden border border-bg-tertiary/50">
             <div className="absolute -right-8 -top-8 w-20 h-20 bg-text-secondary/5 rounded-full blur-2xl"></div>
             <div className="relative space-y-3">
               <div className="flex items-center justify-between gap-3">
@@ -1099,7 +1100,7 @@ const Logs: React.FC = () => {
         )}
 
         {/* Market Phase Card */}
-        <Card className="relative overflow-hidden border border-accent-yellow/30 bg-gradient-to-br from-accent-yellow/5 to-transparent">
+        <Card className="relative overflow-hidden border border-accent-yellow/30">
           <div className="absolute -right-8 -top-8 w-20 h-20 bg-accent-yellow/10 rounded-full blur-2xl"></div>
           <div className="relative space-y-4">
             <div className="flex items-center gap-3">
@@ -1183,7 +1184,7 @@ const Logs: React.FC = () => {
                 {/* CE/PE Columns Layout - Side by Side */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                   {/* CE Column */}
-                  <div className="space-y-3 border border-accent-cyan/40 rounded-lg p-4 bg-gradient-to-br from-accent-cyan/5 to-bg-secondary/30">
+                  <div className="space-y-3 border border-accent-cyan/40 rounded-lg p-4">
                     {/* Column Header */}
                     <div className="flex items-center justify-between pb-3 border-b border-accent-cyan/30">
                       <div className="flex items-center gap-2">
@@ -1268,7 +1269,7 @@ const Logs: React.FC = () => {
                   </div>
 
                   {/* PE Column */}
-                  <div className="space-y-3 border border-accent-red/40 rounded-lg p-4 bg-gradient-to-br from-accent-red/5 to-bg-secondary/30">
+                  <div className="space-y-3 border border-accent-red/40 rounded-lg p-4">
                     {/* Column Header */}
                     <div className="flex items-center justify-between pb-3 border-b border-accent-red/30">
                       <div className="flex items-center gap-2">

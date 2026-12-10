@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -12,24 +14,45 @@ from pathlib import Path
 from typing import Optional
 
 import pandas as pd
-import requests
 
+from core.angel_client import (
+    ANGEL_PRODUCTS,
+    AngelOneClient,
+    normalize_order_book,
+    normalize_position,
+)
+from core.angel_instruments import Instrument, InstrumentMaster
 from core.models import OrderSide
 
 logger = logging.getLogger("core.broker")
 
-
-def _is_openalgo_auth_failure(response: object, message: str) -> bool:
-    """Identify credential failures that will not recover by retrying."""
-    text = f"{response} {message}".lower()
-    return "403" in text or "invalid openalgo apikey" in text or "invalid api key" in text
+# Angel One allows about 3 candle requests per second across the account.
+HISTORY_REQUEST_SPACING_SECONDS = 0.5
+HISTORY_INTERVALS = {
+    "1m": "ONE_MINUTE",
+    "3m": "THREE_MINUTE",
+    "5m": "FIVE_MINUTE",
+    "10m": "TEN_MINUTE",
+    "15m": "FIFTEEN_MINUTE",
+    "30m": "THIRTY_MINUTE",
+    "1h": "ONE_HOUR",
+    "d": "ONE_DAY",
+    "1d": "ONE_DAY",
+}
 
 
 def _is_rate_limit_error(value: object) -> bool:
     text = str(value).lower().replace("-", " ")
     return any(
         marker in text
-        for marker in ("429", "too many requests", "rate limit", "rate exceeded", "throttl")
+        for marker in (
+            "429",
+            "too many requests",
+            "rate limit",
+            "rate exceeded",
+            "exceeding access rate",
+            "throttl",
+        )
     )
 
 
@@ -176,46 +199,59 @@ class ConsoleBroker(BrokerInterface):
         return True
 
 
-class OpenAlgoBroker(BrokerInterface):
-    """BrokerInterface backed by the OpenAlgo REST client."""
+class AngelOneBroker(BrokerInterface):
+    """BrokerInterface backed directly by Angel One's SmartAPI."""
 
     requires_position_reconciliation = True
 
     def __init__(
         self,
-        api_key: str,
-        host: str,
-        ws_url: Optional[str] = None,
+        client: Optional[AngelOneClient] = None,
+        instruments: Optional[InstrumentMaster] = None,
         strategy_tag: str = "HD_Strategy",
         product: str = "MIS",
         exchange_options: str = "NFO",
         dry_run: bool = True,
     ) -> None:
-        try:
-            from openalgo import api  # type: ignore
-        except ImportError as exc:
-            raise RuntimeError(
-                "openalgo package not installed. Install with `pip install openalgo`."
-            ) from exc
-
-        kwargs = {"api_key": api_key, "host": host}
-        self.client = api(**kwargs)
-        self.ws_url = ws_url
+        self.client = client if client is not None else AngelOneClient.from_env()
+        self._instruments = instruments
+        client_code = getattr(getattr(self.client, "credentials", None), "client_code", "angel")
+        self._history_gate_key = hashlib.sha256(f"angel|{client_code}".encode()).hexdigest()[:20]
         self.strategy_tag = strategy_tag
         self.product = product
         self.exchange_options = exchange_options
         self.dry_run = dry_run
         self.position_book_available = False
-        self._positionbook_auth_failed = False
         self._quote_rate_limit_streak = 0
         self._quote_retry_after = 0.0
         self._history_rate_limit_streak = 0
         self._history_retry_after = 0.0
         self._nearest_expiry_cache: dict[tuple[str, str, int, int, str, str], Optional[date]] = {}
         logger.info(
-            "OpenAlgoBroker initialized host=%s ws_url=%s product=%s dry_run=%s",
-            host, ws_url, product, dry_run,
+            "AngelOneBroker initialized product=%s dry_run=%s",
+            product, dry_run,
         )
+
+    @property
+    def instruments(self) -> InstrumentMaster:
+        if self._instruments is None:
+            self._instruments = InstrumentMaster.load()
+        return self._instruments
+
+    def _infer_exchange(self, symbol: str) -> str:
+        if symbol.endswith("CE") or symbol.endswith("PE"):
+            return self.exchange_options
+        upper = symbol.upper()
+        if "SENSEX" in upper:
+            return "BSE_INDEX"
+        return "NSE_INDEX"
+
+    def _resolve(self, symbol: str, exchange: Optional[str] = None) -> Instrument:
+        name = symbol.split(":", 1)[-1].removesuffix("-INDEX")
+        instrument = self.instruments.resolve(name, exchange or self._infer_exchange(name))
+        if instrument is None:
+            raise LookupError(f"{symbol} is not in the Angel One instrument master")
+        return instrument
 
     def resolve_nearest_expiry(
         self,
@@ -226,12 +262,11 @@ class OpenAlgoBroker(BrokerInterface):
         preferred_weekday: Optional[int] = None,
         expiry_policy: str = "weekly",
     ) -> Optional[date]:
-        """Probe option symbols to find the next tradable expiry.
+        """Pick the nearest listed expiry after the trade day.
 
         The trade day itself is excluded because these strategies carry the
         selected contract into the session and must not select an expiry that
-        expires today. This handles broker feeds that don't expose explicit
-        weekly/monthly expiry metadata.
+        expires today. Monthly policy only considers each month's last expiry.
         """
         root = (index_symbol or "").upper().strip()
         policy = (expiry_policy or "weekly").strip().lower()
@@ -241,57 +276,31 @@ class OpenAlgoBroker(BrokerInterface):
             int(atm_strike),
             int(strike_step),
             self.exchange_options,
-            int(preferred_weekday) if preferred_weekday is not None else -1,
             policy,
         )
         if key in self._nearest_expiry_cache:
             return self._nearest_expiry_cache[key]
 
-        strikes = [atm_strike - strike_step, atm_strike, atm_strike + strike_step]
-        strikes = sorted({s for s in strikes if s > 0})
+        expiries = [
+            expiry for expiry in self.instruments.option_expiries(root, self.exchange_options)
+            if expiry > trade_day
+        ]
+        if policy == "monthly":
+            month_ends: dict[tuple[int, int], date] = {}
+            for expiry in expiries:
+                month_ends[(expiry.year, expiry.month)] = expiry
+            expiries = sorted(month_ends.values())
 
-        candidate_days: list[date] = []
-
-        # Prioritize the configured/script-specific expiry weekday first.
-        if preferred_weekday is not None and 0 <= preferred_weekday <= 6:
-            for day_offset in range(1, 70):
-                d = trade_day + timedelta(days=day_offset)
-                is_month_end = (d + timedelta(days=7)).month != d.month
-                if d.weekday() == preferred_weekday and (policy != "monthly" or is_month_end):
-                    candidate_days.append(d)
-                if len(candidate_days) >= 10:
-                    break
-
-        # Add the remaining weekdays as backups with short horizon.
-        for wd in range(0, 5):
-            if preferred_weekday is not None and wd == preferred_weekday:
-                continue
-            count = 0
-            for day_offset in range(1, 35):
-                d = trade_day + timedelta(days=day_offset)
-                is_month_end = (d + timedelta(days=7)).month != d.month
-                if d.weekday() == wd and (policy != "monthly" or is_month_end):
-                    if d not in candidate_days:
-                        candidate_days.append(d)
-                    count += 1
-                if count >= 2:
-                    break
-
-        candidate_days.sort()
-        for candidate_day in candidate_days:
-            expiry_code = candidate_day.strftime("%d%b%y").upper()
-            for strike in strikes:
-                for option_type in ("CE", "PE"):
-                    symbol = f"{root}{expiry_code}{strike}{option_type}"
-                    if self._quote_symbol_exists(symbol):
-                        self._nearest_expiry_cache[key] = candidate_day
-                        logger.info(
-                            "nearest expiry resolved for %s: %s (symbol=%s)",
-                            root,
-                            candidate_day,
-                            symbol,
-                        )
-                        return candidate_day
+        strikes = {atm_strike - strike_step, atm_strike, atm_strike + strike_step}
+        for expiry in expiries:
+            listed = {
+                option.strike for option in self.instruments.options(root, self.exchange_options)
+                if option.expiry == expiry
+            }
+            if listed & strikes:
+                self._nearest_expiry_cache[key] = expiry
+                logger.info("nearest expiry resolved for %s: %s", root, expiry)
+                return expiry
 
         logger.warning(
             "Could not resolve nearest expiry for %s around strike=%s; using fallback expiry logic",
@@ -300,30 +309,6 @@ class OpenAlgoBroker(BrokerInterface):
         )
         self._nearest_expiry_cache[key] = None
         return None
-
-    def _quote_symbol_exists(self, symbol: str) -> bool:
-        """Check a symbol once, respecting the shared quote-endpoint backoff."""
-        if time_module.monotonic() < self._quote_retry_after:
-            return False
-        try:
-            resp = self.client.quotes(symbol=symbol, exchange=self.exchange_options)
-        except Exception as exc:
-            if _is_rate_limit_error(exc):
-                self._record_quote_rate_limit(symbol, str(exc))
-            else:
-                logger.warning("quotes(%s) symbol check failed: %s", symbol, exc)
-            return False
-
-        message = str(resp.get("message") or "") if isinstance(resp, dict) else str(resp)
-        if _is_rate_limit_error(message):
-            self._record_quote_rate_limit(symbol, message)
-            return False
-        if isinstance(resp, dict) and resp.get("status") == "success":
-            self._clear_quote_rate_limit()
-            time_module.sleep(0.03)
-            return True
-        time_module.sleep(0.03)
-        return False
 
     def _record_quote_rate_limit(self, symbol: str, message: str) -> None:
         self._quote_rate_limit_streak += 1
@@ -341,15 +326,17 @@ class OpenAlgoBroker(BrokerInterface):
         self._quote_retry_after = 0.0
 
     def get_ltp(self, symbol: str) -> float:
-        exchange = self._infer_exchange(symbol)
-        quote_symbol = symbol.split(":", 1)[-1]
-        if quote_symbol.endswith("-INDEX"):
-            quote_symbol = quote_symbol.removesuffix("-INDEX")
+        quote_symbol = symbol.split(":", 1)[-1].removesuffix("-INDEX")
         if time_module.monotonic() < self._quote_retry_after:
+            return 0.0
+        try:
+            instrument = self._resolve(symbol)
+        except LookupError as exc:
+            logger.warning("quotes(%s) error: %s", quote_symbol, exc)
             return 0.0
 
         try:
-            resp = self.client.quotes(symbol=quote_symbol, exchange=exchange)
+            data = self.client.ltp(instrument.exchange, instrument.symbol, instrument.token)
         except Exception as exc:
             if _is_rate_limit_error(exc):
                 self._record_quote_rate_limit(quote_symbol, str(exc))
@@ -357,206 +344,122 @@ class OpenAlgoBroker(BrokerInterface):
             logger.warning("quotes(%s) error: %s", quote_symbol, exc)
             return 0.0
 
-        if isinstance(resp, dict) and resp.get("status") == "success":
-            data = resp.get("data") or {}
-            ltp = data.get("ltp") or resp.get("ltp")
-            if ltp is not None:
-                self._clear_quote_rate_limit()
-                return round(float(ltp), 2)
-
-        message = str(resp.get("message") if isinstance(resp, dict) else resp)
-        if _is_rate_limit_error(message):
-            self._record_quote_rate_limit(quote_symbol, message)
-            return 0.0
-
-        logger.warning("quotes(%s) unexpected response: %s", quote_symbol, resp)
+        ltp = data.get("ltp") if isinstance(data, dict) else None
+        if ltp is not None:
+            self._clear_quote_rate_limit()
+            return round(float(ltp), 2)
+        logger.warning("quotes(%s) unexpected response: %s", quote_symbol, data)
         return 0.0
-
-    def fetch_option_chain(
-        self,
-        underlying: str,
-        exchange: str,
-        expiry_date: str,
-    ) -> Optional[dict[str, object]]:
-        optionchain = getattr(self.client, "optionchain", None)
-        if callable(optionchain):
-            response = optionchain(
-                underlying=underlying,
-                exchange=exchange,
-                expiry_date=expiry_date,
-            )
-        else:
-            base_url = getattr(self.client, "base_url", None)
-            api_key = getattr(self.client, "api_key", None)
-            if not isinstance(base_url, str) or not base_url.strip() or not api_key:
-                raise RuntimeError(
-                    "OpenAlgo client does not expose optionchain or the REST API credentials"
-                )
-            try:
-                http_response = requests.post(
-                    f"{base_url.rstrip('/')}/optionchain",
-                    json={
-                        "apikey": api_key,
-                        "underlying": underlying,
-                        "exchange": exchange,
-                        "expiry_date": expiry_date,
-                    },
-                    timeout=15,
-                )
-                http_response.raise_for_status()
-                response = http_response.json()
-            except requests.RequestException as exc:
-                status_code = getattr(
-                    getattr(exc, "response", None),
-                    "status_code",
-                    None,
-                )
-                if status_code == 404:
-                    raise RuntimeError(
-                        "OpenAlgo returned HTTP 404 for /api/v1/optionchain. "
-                        "This server does not expose the option-chain API required "
-                        "to resolve historical option symbols. Update the OpenAlgo "
-                        "server or set OPENALGO_HOST to an instance that supports "
-                        "the option-chain endpoint."
-                    ) from exc
-                raise RuntimeError(
-                    f"option chain HTTP request failed for {underlying}: {exc}"
-                ) from exc
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"option chain response was not valid JSON for {underlying}"
-                ) from exc
-
-        if not isinstance(response, dict) or response.get("status") != "success":
-            message = response.get("message") if isinstance(response, dict) else response
-            raise RuntimeError(f"option chain request failed for {underlying}: {message}")
-        return response
 
     def search_symbols(
         self,
         query: str,
         exchange: str,
     ) -> list[dict[str, object]]:
-        """Search the OpenAlgo symbol master and return matching instruments."""
-        search = getattr(self.client, "search", None)
-        if callable(search):
-            response = search(query=query, exchange=exchange)
-        else:
-            base_url = getattr(self.client, "base_url", None)
-            api_key = getattr(self.client, "api_key", None)
-            if not isinstance(base_url, str) or not base_url.strip() or not api_key:
-                raise RuntimeError(
-                    "OpenAlgo client does not expose search or the REST API credentials"
-                )
-            try:
-                http_response = requests.post(
-                    f"{base_url.rstrip('/')}/search",
-                    json={
-                        "apikey": api_key,
-                        "query": query,
-                        "exchange": exchange,
-                    },
-                    timeout=15,
-                )
-                http_response.raise_for_status()
-                response = http_response.json()
-            except requests.RequestException as exc:
-                status_code = getattr(
-                    getattr(exc, "response", None),
-                    "status_code",
-                    None,
-                )
-                if status_code == 404:
-                    raise RuntimeError(
-                        "OpenAlgo returned HTTP 404 for /api/v1/search. "
-                        "This server does not expose the symbol-search API required "
-                        "to resolve option contracts."
-                    ) from exc
-                raise RuntimeError(
-                    f"OpenAlgo symbol search failed for {query}: {exc}"
-                ) from exc
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"OpenAlgo symbol-search response was not valid JSON for {query}"
-                ) from exc
-
-        if not isinstance(response, dict) or response.get("status") != "success":
-            message = response.get("message") if isinstance(response, dict) else response
-            raise RuntimeError(f"OpenAlgo symbol search failed for {query}: {message}")
-        data = response.get("data")
-        if not isinstance(data, list):
-            raise RuntimeError(f"OpenAlgo symbol search returned no data list for {query}")
-        return [row for row in data if isinstance(row, dict)]
+        """Return option contracts matching '<ROOT> [STRIKE] [CE|PE]' from the instrument master."""
+        words = (query or "").upper().split()
+        side = next((word for word in words if word in ("CE", "PE")), None)
+        strike = next((float(word) for word in words if re.fullmatch(r"\d+(\.\d+)?", word)), None)
+        roots = [word for word in words if word not in ("CE", "PE") and word != str(strike)]
+        if not roots:
+            return []
+        rows = []
+        for option in self.instruments.options(roots[0], exchange):
+            if side and option.option_type != side:
+                continue
+            if strike is not None and option.strike != strike:
+                continue
+            rows.append({
+                "symbol": option.symbol,
+                "name": option.name,
+                "exchange": option.exchange,
+                "token": option.token,
+                "expiry": option.expiry.strftime("%d-%b-%y").upper(),
+                "strike": option.strike,
+                "lotsize": option.lot_size,
+                "instrumenttype": option.option_type,
+            })
+        return rows
 
     def get_position_book(self) -> list[dict[str, object]]:
-        if self._positionbook_auth_failed:
-            return []
         try:
-            response = self.client.positionbook()
+            positions = self.client.positions()
         except Exception as exc:
             self.position_book_available = False
             logger.warning("positionbook error: %s", exc)
             return []
-        if not isinstance(response, dict) or response.get("status") != "success":
-            self.position_book_available = False
-            message = str(response.get("message") if isinstance(response, dict) else response)
-            if _is_openalgo_auth_failure(response, message):
-                self._positionbook_auth_failed = True
-                logger.error(
-                    "positionbook authorization failed; update OPENALGO_API_KEY for this OpenAlgo instance"
-                )
-            else:
-                logger.warning("positionbook unexpected response: %s", response)
-            return []
-        data = response.get("data")
-        if not isinstance(data, list):
-            self.position_book_available = False
-            return []
         self.position_book_available = True
-        return [row for row in data if isinstance(row, dict)]
+        return [normalize_position(row) for row in positions if isinstance(row, dict)]
 
-    def get_order_status(self, order_id: str) -> dict[str, object]:
+    def _order_book(self) -> Optional[list[dict[str, object]]]:
         try:
-            response = self.client.orderstatus(order_id=order_id, strategy=self.strategy_tag)
-        except Exception as exc:
-            logger.warning("orderstatus(%s) error: %s", order_id, exc)
-            return {}
-        if not isinstance(response, dict) or response.get("status") != "success":
-            logger.warning("orderstatus(%s) unexpected response: %s", order_id, response)
-            return {}
-        data = response.get("data")
-        return data if isinstance(data, dict) else {}
-
-    def get_open_orders(self) -> Optional[list[dict[str, object]]]:
-        try:
-            response = self.client.orderbook()
+            return [row for row in self.client.order_book() if isinstance(row, dict)]
         except Exception as exc:
             logger.warning("orderbook error: %s", exc)
             return None
-        if not isinstance(response, dict) or response.get("status") != "success":
-            logger.warning("orderbook unexpected response: %s", response)
-            return None
-        data = response.get("data")
-        orders = data.get("orders") if isinstance(data, dict) else data
-        if not isinstance(orders, list):
+
+    def get_order_status(self, order_id: str) -> dict[str, object]:
+        raw_orders = self._order_book()
+        if raw_orders is None:
+            return {}
+        for order in normalize_order_book(raw_orders)["orders"]:
+            if order["orderid"] == str(order_id):
+                return order
+        logger.warning("orderstatus(%s): order not found in the order book", order_id)
+        return {}
+
+    def get_open_orders(self) -> Optional[list[dict[str, object]]]:
+        raw_orders = self._order_book()
+        if raw_orders is None:
             return None
         closed = {"complete", "filled", "executed", "cancelled", "rejected", "failed"}
         return [
-            row for row in orders
-            if isinstance(row, dict)
-            and str(row.get("order_status") or row.get("status") or "").lower() not in closed
+            order for order in normalize_order_book(raw_orders)["orders"]
+            if str(order["order_status"]).lower() not in closed
         ]
 
     def cancel_order(self, order_id: str) -> bool:
         if self.dry_run:
             logger.info("[DRY_RUN] cancel_order id=%s", order_id)
             return True
-        try:
-            response = self.client.cancelorder(order_id=order_id, strategy=self.strategy_tag)
-        except Exception as exc:
-            logger.warning("cancel order %s error: %s", order_id, exc)
-            return False
-        return isinstance(response, dict) and response.get("status") == "success"
+        raw_orders = self._order_book() or []
+        known = next(
+            (str(row.get("variety") or "") for row in raw_orders if str(row.get("orderid") or "") == str(order_id)),
+            "",
+        )
+        for variety in ([known] if known else ["STOPLOSS", "NORMAL"]):
+            try:
+                self.client.cancel_order(order_id, variety)
+                return True
+            except Exception as exc:
+                logger.warning("cancel order %s (%s) error: %s", order_id, variety, exc)
+        return False
+
+    def _order_params(
+        self,
+        instrument: Instrument,
+        side: OrderSide,
+        quantity: int,
+        order_type: str,
+        variety: str,
+        price: float = 0.0,
+        trigger_price: float = 0.0,
+    ) -> dict[str, str]:
+        return {
+            "variety": variety,
+            "tradingsymbol": instrument.symbol,
+            "symboltoken": instrument.token,
+            "transactiontype": side.value,
+            "exchange": instrument.exchange,
+            "ordertype": order_type,
+            "producttype": ANGEL_PRODUCTS.get(self.product, self.product),
+            "duration": "DAY",
+            "price": f"{price:.2f}",
+            "triggerprice": f"{trigger_price:.2f}",
+            "squareoff": "0",
+            "stoploss": "0",
+            "quantity": str(int(quantity)),
+        }
 
     def modify_stop_limit_order(
         self,
@@ -567,7 +470,6 @@ class OpenAlgoBroker(BrokerInterface):
         trigger_price: float,
         limit_price: float,
     ) -> bool:
-        exchange = self._infer_exchange(symbol)
         if self.dry_run:
             logger.info(
                 "[DRY_RUN] modify_stop_limit_order id=%s %s %s qty=%s trigger=%.2f limit=%.2f",
@@ -594,23 +496,15 @@ class OpenAlgoBroker(BrokerInterface):
                 )
                 return False
         try:
-            response = self.client.modifyorder(
-                order_id=order_id,
-                strategy=self.strategy_tag,
-                symbol=symbol,
-                action=side.value,
-                exchange=exchange,
-                price_type="SL",
-                product=self.product,
-                quantity=int(quantity),
-                price=round(float(limit_price), 2),
-                trigger_price=round(float(trigger_price), 2),
+            instrument = self._resolve(symbol, self._infer_exchange(symbol))
+            params = self._order_params(
+                instrument, side, quantity, "STOPLOSS_LIMIT", "STOPLOSS",
+                round(float(limit_price), 2), round(float(trigger_price), 2),
             )
+            params["orderid"] = str(order_id)
+            self.client.modify_order(params)
         except Exception as exc:
             logger.error("modifyorder SL error for %s (%s): %s", symbol, order_id, exc)
-            return False
-        if not isinstance(response, dict) or response.get("status") != "success":
-            logger.warning("modifyorder SL rejected for %s (%s): %s", symbol, order_id, response)
             return False
 
         orders = self.get_open_orders()
@@ -645,7 +539,6 @@ class OpenAlgoBroker(BrokerInterface):
         trigger_price: float,
         limit_price: float,
     ) -> str:
-        exchange = self._infer_exchange(symbol)
         if self.dry_run:
             oid = f"DRY-SL-L-{symbol}-{side.value}-{quantity}"
             logger.info(
@@ -654,24 +547,17 @@ class OpenAlgoBroker(BrokerInterface):
             )
             return oid
         try:
-            resp = self.client.placeorder(
-                strategy=self.strategy_tag,
-                symbol=symbol,
-                action=side.value,
-                exchange=exchange,
-                price_type="SL",
-                product=self.product,
-                quantity=int(quantity),
-                price=round(float(limit_price), 2),
-                trigger_price=round(float(trigger_price), 2),
-            )
+            instrument = self._resolve(symbol, self._infer_exchange(symbol))
+            response = self.client.place_order(self._order_params(
+                instrument, side, quantity, "STOPLOSS_LIMIT", "STOPLOSS",
+                round(float(limit_price), 2), round(float(trigger_price), 2),
+            ))
         except Exception as exc:
             logger.error("placeorder SL error for %s: %s", symbol, exc)
             raise
-        return self._extract_order_id(resp)
+        return self._extract_order_id(response)
 
     def place_market_order(self, symbol: str, side: OrderSide, quantity: int) -> str:
-        exchange = self._infer_exchange(symbol)
         if self.dry_run:
             oid = f"DRY-MKT-{symbol}-{side.value}-{quantity}"
             logger.info(
@@ -680,19 +566,53 @@ class OpenAlgoBroker(BrokerInterface):
             )
             return oid
         try:
-            resp = self.client.placeorder(
-                strategy=self.strategy_tag,
-                symbol=symbol,
-                action=side.value,
-                exchange=exchange,
-                price_type="MARKET",
-                product=self.product,
-                quantity=int(quantity),
+            instrument = self._resolve(symbol, self._infer_exchange(symbol))
+            response = self.client.place_order(
+                self._order_params(instrument, side, quantity, "MARKET", "NORMAL")
             )
         except Exception as exc:
             logger.error("placeorder MARKET error for %s: %s", symbol, exc)
             raise
-        return self._extract_order_id(resp)
+        return self._extract_order_id(response)
+
+    @staticmethod
+    def _extract_order_id(response) -> str:
+        order_id = str((response or {}).get("orderid") or "") if isinstance(response, dict) else ""
+        if not order_id:
+            raise RuntimeError(f"Order rejected: {response}")
+        return order_id
+
+    def _history_request_gate(self, cooldown: float = 0.0) -> None:
+        directory = Path(os.getenv("LOGS_DIR", "logs"))
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f".history_gate_{self._history_gate_key}.json"
+        with path.open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            handle.seek(0)
+            try:
+                state = json.load(handle)
+            except json.JSONDecodeError:
+                state = {}
+            now = time_module.time()
+            if cooldown:
+                state["cooldown_until"] = max(state.get("cooldown_until", 0), now + cooldown)
+            else:
+                if state.get("cooldown_until", 0) > now:
+                    raise RuntimeError("history rate-limit cooldown active across strategy processes")
+                delay = max(0.0, state.get("next_request_at", 0) - now)
+                if delay:
+                    time_module.sleep(delay)
+                state["next_request_at"] = time_module.time() + HISTORY_REQUEST_SPACING_SECONDS
+            handle.seek(0)
+            handle.truncate()
+            json.dump(state, handle)
+            handle.flush()
+
+    @staticmethod
+    def _history_window(start_date: str, end_date: str) -> tuple[str, str]:
+        start = start_date if len(start_date) > 10 else f"{start_date} 09:00"
+        end = end_date if len(end_date) > 10 else f"{end_date} 15:30"
+        return start, end
 
     def fetch_history(
         self,
@@ -705,42 +625,33 @@ class OpenAlgoBroker(BrokerInterface):
         retry_in = self._history_retry_after - time_module.monotonic()
         if retry_in > 0:
             raise RuntimeError(f"history rate-limit cooldown active for {retry_in:.1f}s")
+        angel_interval = HISTORY_INTERVALS.get(str(interval).strip().lower())
+        if angel_interval is None:
+            raise RuntimeError(f"Unsupported history interval for Angel One: {interval}")
+        instrument = self._resolve(symbol, exchange)
+        from_date, to_date = self._history_window(start_date, end_date)
 
-        max_attempts = 2
-        transient_errors = (
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError,
-            TimeoutError,
-        )
-        for attempt in range(max_attempts):
+        rows = None
+        for attempt in range(2):
+            self._history_request_gate()
             try:
-                df = self.client.history(
-                    symbol=symbol,
-                    exchange=exchange,
-                    interval=interval,
-                    start_date=start_date,
-                    end_date=end_date,
+                rows = self.client.candles(
+                    instrument.exchange, instrument.token, angel_interval, from_date, to_date
                 )
                 break
-            except transient_errors as exc:
-                if attempt == max_attempts - 1:
-                    raise
-                logger.warning(
-                    "history request timed out for %s; retrying once: %s",
-                    symbol,
-                    exc,
-                )
-                time_module.sleep(0.5)
             except Exception as exc:
                 if _is_rate_limit_error(exc):
                     self._record_history_rate_limit(str(exc))
+                    raise
+                if attempt == 0 and "request failed" in str(exc).lower():
+                    logger.warning("history request failed for %s; retrying once: %s", symbol, exc)
+                    time_module.sleep(0.5)
+                    continue
                 raise
-        if isinstance(df, dict):
-            if _is_rate_limit_error(df):
-                self._record_history_rate_limit(str(df))
-            raise RuntimeError(f"history returned error for {symbol}: {df}")
-        if df is None or df.empty:
+        if not rows:
             raise RuntimeError(f"No history data for {symbol}")
+        df = pd.DataFrame(rows, columns=["datetime", "open", "high", "low", "close", "volume"])
+        df["datetime"] = pd.to_datetime(df["datetime"])
         self._history_rate_limit_streak = 0
         self._history_retry_after = 0.0
         return df
@@ -749,6 +660,7 @@ class OpenAlgoBroker(BrokerInterface):
         self._history_rate_limit_streak += 1
         delay = min(10.0 * (2 ** min(self._history_rate_limit_streak - 1, 4)), 120.0)
         self._history_retry_after = time_module.monotonic() + delay
+        self._history_request_gate(cooldown=delay)
         logger.warning(
             "history rate-limited; pausing history requests for %.1fs: %s",
             delay,
@@ -756,7 +668,7 @@ class OpenAlgoBroker(BrokerInterface):
         )
 
     def discover_index_profile(self, script: str) -> dict[str, object]:
-        """Discover instrument metadata for index option trading from OpenAlgo.
+        """Read strike step, lot size and expiry weekday for an index from the instrument master.
 
         Returns keys used by StrategyConfig:
         - spot_symbol
@@ -779,211 +691,46 @@ class OpenAlgoBroker(BrokerInterface):
             "SENSEX": {"strike_step": 100, "option_lot_size": 20, "weekly_expiry_weekday": 3},
         }
         spot_exch, opt_exch = default_exchanges.get(canonical, ("NSE_INDEX", self.exchange_options))
-        env_prefix = canonical
-        spot_exch = os.getenv(f"{env_prefix}_EXCHANGE_SPOT", spot_exch).strip() or spot_exch
-        opt_exch = os.getenv(f"{env_prefix}_EXCHANGE_OPTIONS", opt_exch).strip() or opt_exch
+        spot_exch = os.getenv(f"{canonical}_EXCHANGE_SPOT", spot_exch).strip() or spot_exch
+        opt_exch = os.getenv(f"{canonical}_EXCHANGE_OPTIONS", opt_exch).strip() or opt_exch
 
-        payload, discovery_error = self._discover_payload(canonical, spot_exch, opt_exch)
-        if payload is None:
-            fallback = fallback_metadata.get(canonical)
-            if fallback is None:
-                raise RuntimeError(
-                    f"Could not discover instrument metadata for '{script}' from OpenAlgo"
-                    + (f": {discovery_error}" if discovery_error else "")
-                )
-            logger.warning(
-                "OpenAlgo metadata discovery unavailable for %s; using configured index defaults "
-                "exchange_spot=%s exchange_options=%s strike_step=%s lot_size=%s%s",
-                canonical,
-                spot_exch,
-                opt_exch,
-                os.getenv(f"{env_prefix}_STRIKE_STEP", str(fallback["strike_step"])),
-                os.getenv(f"{env_prefix}_OPTION_LOT_SIZE", str(fallback["option_lot_size"])),
-                f" ({discovery_error})" if discovery_error else "",
+        strike_step = lot_size = expiry_weekday = None
+        try:
+            options = self.instruments.options(canonical, opt_exch)
+        except Exception as exc:
+            logger.warning("Angel One instrument master unavailable for %s: %s", canonical, exc)
+            options = []
+        if options:
+            first_expiry = min(option.expiry for option in options)
+            strikes = sorted({option.strike for option in options if option.expiry == first_expiry})
+            gaps = [round(later - earlier) for earlier, later in zip(strikes, strikes[1:]) if later > earlier]
+            strike_step = min(gaps) if gaps else None
+            lot_size = next(option.lot_size for option in options if option.expiry == first_expiry)
+            expiry_weekday = first_expiry.weekday()
+
+        fallback = fallback_metadata.get(canonical)
+        if fallback is None and (strike_step is None or lot_size is None):
+            raise RuntimeError(
+                f"Could not discover instrument metadata for '{script}' from the Angel One instrument master"
             )
-            return {
-                "spot_symbol": canonical,
-                "option_index_symbol": canonical,
-                "exchange_spot": spot_exch,
-                "exchange_options": opt_exch,
-                "strike_step": int(os.getenv(f"{env_prefix}_STRIKE_STEP", fallback["strike_step"])),
-                "option_lot_size": int(os.getenv(f"{env_prefix}_OPTION_LOT_SIZE", fallback["option_lot_size"])),
-                "weekly_expiry_weekday": int(
-                    os.getenv(f"{env_prefix}_EXPIRY_WEEKDAY", fallback["weekly_expiry_weekday"])
-                ),
-            }
-
-        numeric = self._extract_numeric_fields(payload)
-        discovered_root = self._extract_option_root(payload)
-        if canonical in fallback_metadata and discovered_root not in (None, canonical):
-            numeric = {}
-        strike_step = self._extract_strike_step(payload)
-        if canonical in fallback_metadata and discovered_root not in (None, canonical):
-            strike_step = None
-        lot_size = numeric.get("lot_size")
-        if lot_size is None:
-            lot_size = numeric.get("market_lot")
-        env_strike_step = os.getenv(f"{env_prefix}_STRIKE_STEP")
-        env_lot_size = os.getenv(f"{env_prefix}_OPTION_LOT_SIZE")
-        if env_strike_step and env_strike_step.strip():
-            strike_step = int(env_strike_step)
-        if env_lot_size and env_lot_size.strip():
-            lot_size = int(env_lot_size)
-        missing_both = strike_step is None and lot_size is None
-        if strike_step is None or lot_size is None:
-            fallback = fallback_metadata.get(canonical)
-            if fallback is not None:
-                if strike_step is None:
-                    strike_step = int(fallback["strike_step"])
-                if lot_size is None:
-                    lot_size = int(fallback["option_lot_size"])
-                log_fn = logger.info if missing_both else logger.warning
-                log_fn(
-                    "OpenAlgo discovery missing strike/lot metadata for %s; using fallback strike_step=%s lot_size=%s",
-                    canonical,
-                    strike_step,
-                    lot_size,
+        if fallback is not None:
+            if strike_step is None or lot_size is None or expiry_weekday is None:
+                logger.warning(
+                    "Angel One instrument master lacks metadata for %s; using configured index defaults", canonical
                 )
-            else:
-                if strike_step is None:
-                    raise RuntimeError(
-                        f"OpenAlgo discovery for '{script}' did not return strike-step metadata"
-                    )
-                if lot_size is None:
-                    raise RuntimeError(
-                        f"OpenAlgo discovery for '{script}' did not return lot-size metadata"
-                    )
-
-        symbol_guess = self._extract_symbol(payload) or canonical
-        option_root = canonical if canonical in fallback_metadata else (
-            discovered_root or symbol_guess or canonical
-        )
-        weekly_expiry_weekday = self._extract_weekly_expiry_weekday(payload)
-        env_expiry_weekday = os.getenv(f"{env_prefix}_EXPIRY_WEEKDAY")
-        if env_expiry_weekday and env_expiry_weekday.strip():
-            weekly_expiry_weekday = int(env_expiry_weekday)
+            strike_step = strike_step if strike_step is not None else fallback["strike_step"]
+            lot_size = lot_size if lot_size is not None else fallback["option_lot_size"]
+            expiry_weekday = expiry_weekday if expiry_weekday is not None else fallback["weekly_expiry_weekday"]
 
         return {
             "spot_symbol": canonical,
-            "option_index_symbol": option_root,
+            "option_index_symbol": canonical,
             "exchange_spot": spot_exch,
             "exchange_options": opt_exch,
-            "strike_step": int(strike_step),
-            "option_lot_size": int(lot_size),
-            "weekly_expiry_weekday": int(weekly_expiry_weekday),
+            "strike_step": int(os.getenv(f"{canonical}_STRIKE_STEP") or strike_step),
+            "option_lot_size": int(os.getenv(f"{canonical}_OPTION_LOT_SIZE") or lot_size),
+            "weekly_expiry_weekday": int(os.getenv(f"{canonical}_EXPIRY_WEEKDAY") or expiry_weekday),
         }
-
-    def _discover_payload(
-        self,
-        canonical: str,
-        spot_exchange: str,
-        options_exchange: str,
-    ) -> tuple[object | None, str | None]:
-        aliases = self._symbol_aliases(canonical)
-        last_error: Optional[str] = None
-        first_usable_payload = None
-        expiry_dates_by_alias: dict[str, list[str]] = {}
-
-        expiry_method = getattr(self.client, "expiry", None)
-        if expiry_method is not None:
-            for alias in aliases:
-                discovered_dates: list[str] = []
-                expiry_kwargs_candidates = [
-                    {"exchange": options_exchange, "symbol": alias, "instrumenttype": "OPTIDX"},
-                    {"exchange": options_exchange, "underlying": alias, "instrumenttype": "OPTIDX"},
-                    {"exchange": options_exchange, "symbol": alias},
-                ]
-                for kwargs in expiry_kwargs_candidates:
-                    try:
-                        resp = expiry_method(**kwargs)
-                    except Exception:
-                        continue
-                    if isinstance(resp, dict) and resp.get("status") == "error":
-                        msg = resp.get("message")
-                        if isinstance(msg, str) and msg.strip():
-                            last_error = msg.strip()
-                    discovered_dates.extend(self._extract_expiry_dates(resp))
-                if discovered_dates:
-                    # Keep first-seen order while de-duplicating.
-                    expiry_dates_by_alias[alias] = list(dict.fromkeys(discovered_dates))
-
-        method_candidates: list[tuple[str, list[dict[str, object]]]] = []
-        for alias in aliases:
-            optionchain_kwargs: list[dict[str, object]] = [
-                {"underlying": alias, "exchange": options_exchange},
-                {"underlying": alias, "exchange": spot_exchange},
-            ]
-            for expiry_date in expiry_dates_by_alias.get(alias, []):
-                optionchain_kwargs.append(
-                    {"underlying": alias, "exchange": options_exchange, "expiry_date": expiry_date}
-                )
-                optionchain_kwargs.append(
-                    {"underlying": alias, "exchange": spot_exchange, "expiry_date": expiry_date}
-                )
-
-            method_candidates.extend(
-                [
-                    (
-                        "optionchain",
-                        optionchain_kwargs,
-                    ),
-                    (
-                        "search",
-                        [
-                            {"exchange": options_exchange, "query": alias},
-                            {"exchange": spot_exchange, "query": alias},
-                        ],
-                    ),
-                    (
-                        "symbol",
-                        [
-                            {"exchange": spot_exchange, "symbol": alias},
-                            {"exchange": options_exchange, "symbol": alias},
-                        ],
-                    ),
-                    (
-                        "instruments",
-                        [
-                            {"exchange": options_exchange},
-                            {"exchange": spot_exchange},
-                        ],
-                    ),
-                    (
-                        "expiry",
-                        [
-                            {"exchange": options_exchange, "symbol": alias, "instrumenttype": "OPTIDX"},
-                        ],
-                    ),
-                ]
-            )
-
-        for method_name, kwargs_list in method_candidates:
-            method = getattr(self.client, method_name, None)
-            if method is None:
-                continue
-            for kwargs in kwargs_list:
-                try:
-                    resp = method(**kwargs)
-                except Exception:
-                    continue
-                if isinstance(resp, dict) and resp.get("status") == "error":
-                    msg = resp.get("message")
-                    if isinstance(msg, str) and msg.strip():
-                        last_error = msg.strip()
-                if self._is_usable_payload(resp):
-                    if first_usable_payload is None:
-                        first_usable_payload = resp
-                    has_step = self._extract_strike_step(resp) is not None
-                    numeric = self._extract_numeric_fields(resp)
-                    has_lot = (
-                        numeric.get("lot_size") is not None
-                        or numeric.get("market_lot") is not None
-                    )
-                    if has_step and has_lot:
-                        return resp, None
-        if first_usable_payload is not None:
-            return first_usable_payload, None
-        return None, last_error
 
     @staticmethod
     def _normalize_script_name(script: str) -> str:
@@ -998,265 +745,9 @@ class OpenAlgoBroker(BrokerInterface):
         }
         return alias_map.get(key, key)
 
-    @staticmethod
-    def _symbol_aliases(canonical: str) -> list[str]:
-        aliases = {
-            "NIFTY": ["NIFTY", "NIFTY 50"],
-            "BANKNIFTY": ["BANKNIFTY", "NIFTY BANK"],
-            "SENSEX": ["SENSEX", "BSE SENSEX"],
-        }
-        return aliases.get(canonical, [canonical])
 
-    @staticmethod
-    def _is_usable_payload(payload) -> bool:
-        if payload is None:
-            return False
-        if isinstance(payload, dict) and payload.get("status") == "error":
-            return False
-        return True
-
-    @staticmethod
-    def _walk_objects(payload):
-        stack = [payload]
-        while stack:
-            cur = stack.pop()
-            yield cur
-            if isinstance(cur, dict):
-                for v in cur.values():
-                    if isinstance(v, (dict, list, tuple)):
-                        stack.append(v)
-            elif isinstance(cur, (list, tuple)):
-                for v in cur:
-                    if isinstance(v, (dict, list, tuple)):
-                        stack.append(v)
-
-    @staticmethod
-    def _coerce_number(value: object) -> Optional[float]:
-        if isinstance(value, (int, float)):
-            return float(value)
-        if isinstance(value, str):
-            text = value.strip().replace(",", "")
-            try:
-                return float(text)
-            except ValueError:
-                return None
-        return None
-
-    @classmethod
-    def _extract_numeric_fields(cls, payload) -> dict[str, int]:
-        out: dict[str, int] = {}
-        key_map = {
-            "lot_size": "lot_size",
-            "lotsize": "lot_size",
-            "market_lot": "market_lot",
-            "marketlot": "market_lot",
-        }
-        for item in cls._walk_objects(payload):
-            if not isinstance(item, dict):
-                continue
-            normalized = {str(k).lower(): v for k, v in item.items()}
-            for raw_key, target in key_map.items():
-                if raw_key not in normalized:
-                    continue
-                val = cls._coerce_number(normalized.get(raw_key))
-                if val is None:
-                    continue
-                if val > 0:
-                    out[target] = int(round(val))
-        return out
-
-    @classmethod
-    def _extract_strike_step(cls, payload) -> Optional[int]:
-        direct_keys = ("strike_step", "strikestep", "strike_interval", "strikeinterval")
-        for item in cls._walk_objects(payload):
-            if not isinstance(item, dict):
-                continue
-            normalized = {str(k).lower(): v for k, v in item.items()}
-            for key in direct_keys:
-                if key not in normalized:
-                    continue
-                val = cls._coerce_number(normalized.get(key))
-                if val and val > 0:
-                    return int(round(val))
-
-        strikes: list[float] = []
-        for item in cls._walk_objects(payload):
-            if isinstance(item, dict):
-                normalized = {str(k).lower(): v for k, v in item.items()}
-                for key in ("strike", "strike_price", "strikeprice"):
-                    if key in normalized:
-                        val = cls._coerce_number(normalized.get(key))
-                        if val is not None:
-                            strikes.append(val)
-            elif isinstance(item, (list, tuple)):
-                for v in item:
-                    val = cls._coerce_number(v)
-                    if val is not None:
-                        strikes.append(val)
-
-        unique = sorted({int(round(s)) for s in strikes if s > 0})
-        if len(unique) < 2:
-            return None
-        diffs = [b - a for a, b in zip(unique, unique[1:]) if (b - a) > 0]
-        return min(diffs)
-
-    @classmethod
-    def _extract_symbol(cls, payload) -> Optional[str]:
-        keys = ("brsymbol", "name", "symbol", "tradingsymbol", "index")
-        for item in cls._walk_objects(payload):
-            if not isinstance(item, dict):
-                continue
-            normalized = {str(k).lower(): v for k, v in item.items()}
-            for key in keys:
-                value = normalized.get(key)
-                if isinstance(value, str) and value.strip():
-                    root = cls._infer_index_root(value)
-                    if root is not None:
-                        return root
-        return None
-
-    @classmethod
-    def _extract_option_root(cls, payload) -> Optional[str]:
-        keys = (
-            "underlying",
-            "underlying_symbol",
-            "index_symbol",
-            "option_root",
-            "brsymbol",
-            "name",
-            "symbol",
-        )
-        for item in cls._walk_objects(payload):
-            if not isinstance(item, dict):
-                continue
-            normalized = {str(k).lower(): v for k, v in item.items()}
-            for key in keys:
-                value = normalized.get(key)
-                if isinstance(value, str) and value.strip():
-                    root = cls._infer_index_root(value)
-                    if root is not None:
-                        return root
-        return None
-
-    @staticmethod
-    def _infer_index_root(value: str) -> Optional[str]:
-        text = value.strip().upper().replace(" ", "")
-        if not text:
-            return None
-        if "BANKNIFTY" in text or "NIFTYBANK" in text:
-            return "BANKNIFTY"
-        if "SENSEX" in text:
-            return "SENSEX"
-        if "NIFTY" in text:
-            return "NIFTY"
-        return None
-
-    @classmethod
-    def _extract_weekly_expiry_weekday(cls, payload) -> int:
-        # Default to Tuesday for backward compatibility with existing config.
-        default_weekday = 1
-        for item in cls._walk_objects(payload):
-            if not isinstance(item, dict):
-                continue
-            normalized = {str(k).lower(): v for k, v in item.items()}
-            for key in ("weekly_expiry_weekday", "expiry_weekday"):
-                if key in normalized:
-                    val = cls._coerce_number(normalized.get(key))
-                    if val is not None and 0 <= int(val) <= 6:
-                        return int(val)
-
-        dates: list[date] = []
-        for item in cls._walk_objects(payload):
-            if isinstance(item, dict):
-                normalized = {str(k).lower(): v for k, v in item.items()}
-                for key in ("expiry", "expiry_date", "expdate", "exp"):
-                    if key not in normalized:
-                        continue
-                    parsed = cls._parse_date(normalized.get(key))
-                    if parsed is not None:
-                        dates.append(parsed)
-            elif isinstance(item, (list, tuple)):
-                for value in item:
-                    parsed = cls._parse_date(value)
-                    if parsed is not None:
-                        dates.append(parsed)
-
-        if not dates:
-            return default_weekday
-        # Weekly expiries tend to dominate chain payloads; pick most frequent weekday.
-        counts: dict[int, int] = {}
-        for d in dates:
-            wd = d.weekday()
-            counts[wd] = counts.get(wd, 0) + 1
-        return max(counts.items(), key=lambda kv: kv[1])[0]
-
-    @staticmethod
-    def _parse_date(value: object) -> Optional[date]:
-        if not isinstance(value, str):
-            return None
-        text = value.strip()
-        if not text:
-            return None
-        for fmt in (
-            "%Y-%m-%d",
-            "%Y/%m/%d",
-            "%d-%m-%Y",
-            "%d/%m/%Y",
-            "%d-%b-%y",
-            "%d-%b-%Y",
-            "%d%b%y",
-            "%d%b%Y",
-            "%d %b %Y",
-        ):
-            try:
-                return datetime.strptime(text, fmt).date()
-            except ValueError:
-                continue
-        return None
-
-    @classmethod
-    def _extract_expiry_dates(cls, payload) -> list[str]:
-        """Collect all parseable expiry values in ISO format (YYYY-MM-DD)."""
-        out: list[str] = []
-        for item in cls._walk_objects(payload):
-            if isinstance(item, dict):
-                normalized = {str(k).lower(): v for k, v in item.items()}
-                for key in ("expiry", "expiry_date", "expdate", "exp"):
-                    if key not in normalized:
-                        continue
-                    parsed = cls._parse_date(normalized.get(key))
-                    if parsed is not None:
-                        out.append(parsed.isoformat())
-            elif isinstance(item, (list, tuple)):
-                for value in item:
-                    parsed = cls._parse_date(value)
-                    if parsed is not None:
-                        out.append(parsed.isoformat())
-        return out
-
-    def _infer_exchange(self, symbol: str) -> str:
-        if symbol.endswith("CE") or symbol.endswith("PE"):
-            return self.exchange_options
-        upper = symbol.upper()
-        if "SENSEX" in upper:
-            return "BSE_INDEX"
-        return "NSE_INDEX"
-
-    @staticmethod
-    def _extract_order_id(resp) -> str:
-        if isinstance(resp, dict):
-            if resp.get("status") == "success":
-                return str(
-                    resp.get("orderid")
-                    or (resp.get("data") or {}).get("orderid")
-                    or ""
-                )
-            raise RuntimeError(f"Order rejected: {resp}")
-        return str(resp)
-
-
-class TestTradingBroker(OpenAlgoBroker):
-    """Use OpenAlgo for market data and keep all order activity virtual."""
+class TestTradingBroker(AngelOneBroker):
+    """Use Angel One for market data and keep all order activity virtual."""
 
     __test__ = False
     execution_mode = "TEST"
@@ -1264,19 +755,17 @@ class TestTradingBroker(OpenAlgoBroker):
 
     def __init__(
         self,
-        api_key: str,
-        host: str,
         instrument_id: str,
         instrument_name: str,
-        ws_url: Optional[str] = None,
+        client: Optional[AngelOneClient] = None,
+        instruments: Optional[InstrumentMaster] = None,
         strategy_tag: str = "Strategy",
         product: str = "MIS",
         exchange_options: str = "NFO",
     ) -> None:
         super().__init__(
-            api_key=api_key,
-            host=host,
-            ws_url=ws_url,
+            client=client,
+            instruments=instruments,
             strategy_tag=strategy_tag,
             product=product,
             exchange_options=exchange_options,
@@ -1294,6 +783,38 @@ class TestTradingBroker(OpenAlgoBroker):
         self._trades: list[dict[str, object]] = []
         self._alerts: list[dict[str, object]] = []
         self._load_state()
+        self._expire_previous_day_activity()
+
+    @staticmethod
+    def _local_date(value: object) -> Optional[date]:
+        try:
+            parsed = datetime.fromisoformat(str(value or ""))
+        except ValueError:
+            return None
+        return parsed.astimezone().date() if parsed.tzinfo else parsed.date()
+
+    def _expire_previous_day_activity(self) -> None:
+        """Intraday virtual orders and positions do not carry into the next day.
+
+        Without this, an old pending stop order could fill on today's prices and
+        an old position would be treated as open by the strategy.
+        """
+        today = datetime.now().astimezone().date()
+        changed = False
+        for order in self._orders:
+            placed = self._local_date(order.get("timestamp"))
+            if order.get("order_status") == "open" and placed is not None and placed < today:
+                order["order_status"] = "cancelled"
+                order["cancelled_at"] = datetime.now().astimezone().isoformat()
+                changed = True
+        for symbol, position in list(self._positions.items()):
+            opened = self._local_date(position.get("opened_at"))
+            if opened is not None and opened < today:
+                logger.warning("Dropping virtual position %s left open since %s", symbol, opened)
+                del self._positions[symbol]
+                changed = True
+        if changed:
+            self._persist_state()
 
     @staticmethod
     def _alert_dedupe_key(timestamp: str, category: str, message: str) -> tuple[str, str, str]:

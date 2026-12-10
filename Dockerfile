@@ -1,8 +1,13 @@
-# Strategy Container - Python Trading Engine
-FROM python:3.11-slim
+FROM node:18-bookworm-slim AS frontend
+WORKDIR /app/frontend-react
+COPY frontend-react/package*.json ./
+RUN npm install
+COPY frontend-react/ ./
+
+FROM python:3.11-slim-bookworm
 
 LABEL maintainer="Trading Strategy"
-LABEL description="Trading Strategy Runner Engine"
+LABEL description="Trading Strategy Platform"
 
 # Set timezone
 ENV TZ=Asia/Kolkata
@@ -20,7 +25,11 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
+    libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=frontend /usr/local/bin/node /usr/local/bin/node
+COPY --from=frontend /app/frontend-react /app/frontend-react
 
 # Copy and install Python dependencies
 COPY requirements.txt .
@@ -33,21 +42,17 @@ COPY export_dashboard_data.py .
 COPY api_server.py .
 COPY core ./core
 COPY strategies ./strategies
-COPY frontend ./frontend
 COPY pytest.ini .
 COPY .env.example .env.example
-COPY start_with_api.sh .
+COPY container_supervisor.py .
 
 # Create necessary directories (logs will be mounted as volume)
 RUN mkdir -p logs data
-
-# Make start script executable
-RUN chmod +x start_with_api.sh
 
 # Environment defaults
 ENV STRATEGY=ema21
 ENV MODE=live
 ENV SCRIPT="NIFTY BANKNIFTY"
 
-# Run both strategy engine and API server
-CMD ["./start_with_api.sh"]
+EXPOSE 3000 4000 5003
+CMD ["python3", "container_supervisor.py"]

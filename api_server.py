@@ -3,6 +3,7 @@
 import os
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from pathlib import Path
@@ -13,6 +14,20 @@ app = Flask(__name__)
 CORS(app)
 DAILY_PNL_FILE = Path("logs") / "daily_pnl.json"
 DASHBOARD_DATA_FILE = Path("logs") / "dashboard_data.json"
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _today_ist():
+    return datetime.now(IST).date()
+
+
+def _ist_date(value):
+    """Calendar date (IST) of an ISO timestamp, or None when it cannot be read."""
+    try:
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(IST).date() if parsed.tzinfo else parsed.date()
 
 # Initialize database connection
 try:
@@ -21,20 +36,6 @@ try:
     logger.info("✅ Database initialized successfully")
 except Exception as e:
     logger.warning(f"⚠️  Database initialization skipped: {e}")
-
-# OpenAlgo credentials from environment
-OPENALGO_API_KEY = os.getenv("OPENALGO_API_KEY", "default_key")
-OPENALGO_HOST = os.getenv("OPENALGO_HOST", "http://localhost:5000")
-
-# Initialize OpenAlgo client
-try:
-    from openalgo import api
-    openalgo_client = api(api_key=OPENALGO_API_KEY, host=OPENALGO_HOST)
-    logger.info(f"OpenAlgo connected to {OPENALGO_HOST}")
-except Exception as e:
-    logger.warning(f"OpenAlgo not available: {e}")
-    openalgo_client = None
-
 
 # ==================== Symbol Search ====================
 
@@ -101,12 +102,12 @@ def search_symbols():
 @app.route("/api/symbols/validate", methods=["POST"])
 def validate_symbol():
     """
-    Validate if a symbol is available in OpenAlgo.
+    Validate if a symbol is one of the supported index scripts.
     
     Request body:
         {"symbol": "NIFTY"}
     
-    Returns info about whether the symbol is valid and available in OpenAlgo.
+    Returns info about whether the symbol is valid.
     """
     data = request.get_json() or {}
     symbol = str(data.get("symbol", "")).upper().strip()
@@ -183,6 +184,7 @@ def get_test_trading_data():
     orders = []
     trades = []
     alerts = []
+    today = _today_ist()
     for filepath in Path("logs").glob("test_trading_*.json"):
         try:
             payload = json.loads(filepath.read_text(encoding="utf-8"))
@@ -197,9 +199,19 @@ def get_test_trading_data():
             "strategy": payload.get("strategy"),
             "updated_at": payload.get("updated_at"),
         })
-        positions.extend(row for row in payload.get("positions", []) if isinstance(row, dict))
-        orders.extend(row for row in payload.get("orders", []) if isinstance(row, dict))
-        trades.extend(row for row in payload.get("trades", []) if isinstance(row, dict))
+        # The ledger keeps full history on disk; the dashboard shows today only.
+        positions.extend(
+            row for row in payload.get("positions", [])
+            if isinstance(row, dict) and _ist_date(row.get("opened_at")) == today
+        )
+        orders.extend(
+            row for row in payload.get("orders", [])
+            if isinstance(row, dict) and _ist_date(row.get("timestamp")) == today
+        )
+        trades.extend(
+            row for row in payload.get("trades", [])
+            if isinstance(row, dict) and _ist_date(row.get("exit_time")) == today
+        )
         alerts.extend(row for row in payload.get("alerts", []) if isinstance(row, dict))
 
     open_pnl = sum(float(position.get("unrealized_pnl", 0) or 0) for position in positions)
@@ -209,8 +221,11 @@ def get_test_trading_data():
     for alert in alerts:
         category = str(alert.get("category") or "")
         timestamp = str(alert.get("timestamp") or "")
+        alert_date = _ist_date(timestamp)
+        if alert_date != today:
+            continue
         if category == "ATM_LOCK":
-            timestamp = timestamp[:10]
+            timestamp = alert_date.isoformat()
         key = (
             str(alert.get("instrument_id") or ""),
             timestamp,
@@ -242,6 +257,24 @@ def get_test_trading_data():
     }), 200
 
 
+def _empty_analytics_summary(message):
+    return {
+        "total_pnl": 0,
+        "net_pnl": 0,
+        "gross_profit": 0,
+        "gross_loss": 0,
+        "trades_completed": 0,
+        "winning_trades": 0,
+        "losing_trades": 0,
+        "win_rate": 0,
+        "profit_factor": 0,
+        "expectancy": 0,
+        "positions": [],
+        "orders": [],
+        "message": message,
+    }
+
+
 @app.route("/api/analytics/summary", methods=["GET"])
 def get_analytics_summary():
     """
@@ -268,24 +301,18 @@ def get_analytics_summary():
         filepath = Path("logs") / "dashboard_data.json"
         
         if not filepath.exists():
-            return jsonify({
-                "total_pnl": 0,
-                "net_pnl": 0,
-                "gross_profit": 0,
-                "gross_loss": 0,
-                "trades_completed": 0,
-                "winning_trades": 0,
-                "losing_trades": 0,
-                "win_rate": 0,
-                "profit_factor": 0,
-                "expectancy": 0,
-                "positions": [],
-                "orders": [],
-                "message": "No data available yet"
-            })
+            return jsonify(_empty_analytics_summary("No data available yet"))
         
         with open(filepath, "r") as f:
             data = json.load(f)
+
+        snapshot_date = _ist_date(data.get("timestamp"))
+        if snapshot_date != _today_ist():
+            shown = snapshot_date.isoformat() if snapshot_date else "unknown date"
+            return jsonify({
+                **_empty_analytics_summary(f"Account snapshot is from {shown}, not today"),
+                "stale": True,
+            })
         
         positions = data.get("positions", [])
         orders_data = data.get("orders", {})
@@ -1069,9 +1096,16 @@ def health():
     except Exception as e:
         db_status = f"error: {str(e)[:30]}"
     
+    try:
+        from core.angel_client import AngelCredentials
+        AngelCredentials.from_env()
+        broker_status = "configured"
+    except RuntimeError:
+        broker_status = "not_configured"
+
     return jsonify({
         "status": "healthy",
-        "openalgo": "connected" if openalgo_client else "disconnected",
+        "broker": broker_status,
         "database": db_status
     })
 

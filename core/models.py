@@ -84,6 +84,9 @@ class PendingExit:
     reason: str
     is_hard_sl: bool
     price: float
+    phase: str = "submitted"
+    cancellation_requested: bool = False
+    cancel_retry_at: Optional[datetime] = None
 
 
 @dataclass

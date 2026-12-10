@@ -4,13 +4,27 @@ import path from 'path'
 import fs from 'fs'
 import type { Connect } from 'vite'
 
+const logsDirectory = process.env.LOGS_DIR || path.resolve(__dirname, '../logs')
+const dashboardDataPath = path.join(logsDirectory, 'dashboard_data.json')
+
+if (!fs.existsSync(dashboardDataPath)) {
+  fs.mkdirSync(logsDirectory, { recursive: true })
+  fs.writeFileSync(dashboardDataPath, JSON.stringify({
+    timestamp: new Date().toISOString(),
+    positions: [],
+    orders: [],
+    account: {},
+  }))
+}
+
 // Plugin to serve log files from ../logs (.json, .txt, .csv)
 function serveLogsPlugin() {
   return {
     name: 'serve-logs',
+    // Registered directly (not as a post hook) so it runs before Vite's SPA
+    // fallback, which would otherwise answer /logs/*.json with index.html.
     configureServer(server: any) {
-      return () => {
-        server.middlewares.use((req: Connect.IncomingMessage, res: Connect.ServerResponse, next: Connect.NextFunction) => {
+      server.middlewares.use((req: Connect.IncomingMessage, res: Connect.ServerResponse, next: Connect.NextFunction) => {
           // Serve all log files from ../logs directory (.json, .txt, .csv)
           if (req.url && req.url.startsWith('/logs/')) {
             console.log('[serve-logs] Intercepting request:', req.url)
@@ -25,7 +39,12 @@ function serveLogsPlugin() {
             
             // Strip query parameters (cache-busting timestamp) to get the actual filename
             let fileName = req.url.replace('/logs/', '').split('?')[0]
-            const filePath = path.join(__dirname, '../logs', fileName)
+            const filePath = path.join(logsDirectory, fileName)
+            if (!filePath.startsWith(path.resolve(logsDirectory) + path.sep)) {
+              res.statusCode = 400
+              res.end('Invalid file path')
+              return
+            }
             
             console.log('[serve-logs] Looking for file:', filePath)
             
@@ -49,14 +68,25 @@ function serveLogsPlugin() {
                 return
               } else {
                 console.log('[serve-logs] ❌ File not found:', filePath)
+                if (fileName === 'dashboard_data.json') {
+                  res.statusCode = 503
+                  res.setHeader('Content-Type', 'application/json')
+                  res.end(JSON.stringify({ error: 'Dashboard snapshot is not available yet.' }))
+                  return
+                }
               }
             } catch (err) {
               console.error('[serve-logs] Error serving file:', err)
+              if (fileName === 'dashboard_data.json') {
+                res.statusCode = 503
+                res.setHeader('Content-Type', 'application/json')
+                res.end(JSON.stringify({ error: 'Dashboard snapshot is temporarily unavailable.' }))
+                return
+              }
             }
           }
           next()
         })
-      }
     },
   }
 }

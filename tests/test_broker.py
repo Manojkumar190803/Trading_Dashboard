@@ -1,78 +1,117 @@
 """Tests for core.broker implementations."""
 
-import builtins
 import json
-from types import SimpleNamespace
+from datetime import date
 
 import pandas as pd
 import pytest
-import requests
 
+from core.angel_client import AngelAPIError
+from core.angel_instruments import Instrument, InstrumentMaster
 from core.broker import (
+    AngelOneBroker,
     BrokerInterface,
     ConsoleBroker,
     HistoricalReplayBroker,
-    OpenAlgoBroker,
     TestTradingBroker,
 )
 from core.models import OrderSide
+from core.option_contracts import select_option_contract
+
+SL_ORDER = {
+    "orderid": "SL-1",
+    "variety": "STOPLOSS",
+    "tradingsymbol": "NIFTY15DEC2625950PE",
+    "transactiontype": "SELL",
+    "status": "trigger pending",
+    "orderstatus": "open",
+    "quantity": "65",
+    "triggerprice": "132.85",
+    "price": "131.85",
+    "ordertype": "STOPLOSS_LIMIT",
+    "producttype": "INTRADAY",
+    "exchange": "NFO",
+}
 
 
-class _StubClient:
+def _option(symbol, token, expiry, strike, root="NIFTY", exchange="NFO", lot=65):
+    return Instrument(token, symbol, root, exchange, "OPTIDX", expiry, strike, lot)
+
+
+def _master():
+    instruments = [
+        Instrument("99926000", "Nifty 50", "NIFTY", "NSE", "AMXIDX", None, None, 1),
+        Instrument("99919000", "SENSEX", "SENSEX", "BSE", "AMXIDX", None, None, 1),
+    ]
+    for day, code in ((date(2026, 12, 15), "15DEC26"), (date(2026, 12, 22), "22DEC26"), (date(2026, 12, 29), "29DEC26")):
+        for strike in (25900, 25950, 26000):
+            for side in ("CE", "PE"):
+                instruments.append(
+                    _option(f"NIFTY{code}{strike}{side}", f"{day.day}{strike}{side}", day, float(strike))
+                )
+    instruments.append(_option("BANKNIFTY29DEC2655000CE", "B1", date(2026, 12, 29), 55000.0, "BANKNIFTY", lot=30))
+    instruments.append(_option("BANKNIFTY29DEC2655100CE", "B2", date(2026, 12, 29), 55100.0, "BANKNIFTY", lot=30))
+    return InstrumentMaster(instruments)
+
+
+class FakeClient:
     def __init__(self):
-        self.quotes_response = {"status": "success", "data": {"ltp": 123.45}}
-        self.placeorder_response = {"status": "success", "orderid": "OID-1"}
-        self.history_response = pd.DataFrame(
-            {
-                "datetime": pd.to_datetime(["2026-08-08 09:20:00"]),
-                "open": [1],
-                "high": [2],
-                "low": [0.5],
-                "close": [1.5],
-                "volume": [100],
-            }
-        )
-        self.last_placeorder_kwargs = None
-        self.last_optionchain_kwargs = None
-        self.optionchain_response = {
-            "status": "success",
-            "data": {
-                "underlying": "NIFTY",
-                "lot_size": 75,
-                "records": [
-                    {"expiry": "2026-08-11", "strike": 24600},
-                    {"expiry": "2026-08-11", "strike": 24650},
-                    {"expiry": "2026-08-11", "strike": 24700},
-                ],
-            },
-        }
+        self.ltp_data = {"ltp": 123.45}
+        self.candle_rows = [["2026-08-08T09:20:00+05:30", 1, 2, 0.5, 1.5, 100]]
+        self.orders = []
+        self.positions_data = []
+        self.placed = []
+        self.modified = []
+        self.cancelled = []
+        self.place_result = {"orderid": "OID-1"}
+        self.ltp_calls = []
+        self.candle_calls = []
 
-    def quotes(self, symbol: str, exchange: str):
-        return self.quotes_response
+    def ltp(self, exchange, trading_symbol, token):
+        self.ltp_calls.append((exchange, trading_symbol, token))
+        if isinstance(self.ltp_data, Exception):
+            raise self.ltp_data
+        return self.ltp_data
 
-    def placeorder(self, **kwargs):
-        self.last_placeorder_kwargs = kwargs
-        return self.placeorder_response
+    def candles(self, exchange, token, interval, from_date, to_date):
+        self.candle_calls.append((exchange, token, interval, from_date, to_date))
+        if isinstance(self.candle_rows, Exception):
+            raise self.candle_rows
+        return self.candle_rows
 
-    def history(self, **kwargs):
-        return self.history_response
+    def place_order(self, params):
+        self.placed.append(params)
+        return self.place_result
 
-    def optionchain(self, **kwargs):
-        self.last_optionchain_kwargs = kwargs
-        return self.optionchain_response
+    def modify_order(self, params):
+        self.modified.append(params)
+        return {"orderid": params["orderid"]}
+
+    def cancel_order(self, order_id, variety):
+        self.cancelled.append((order_id, variety))
+        if variety == "NORMAL" and getattr(self, "reject_normal", False):
+            raise AngelAPIError("order not found")
+        return {"orderid": order_id}
+
+    def order_book(self):
+        if isinstance(self.orders, Exception):
+            raise self.orders
+        return self.orders
+
+    def positions(self):
+        if isinstance(self.positions_data, Exception):
+            raise self.positions_data
+        return self.positions_data
 
 
 @pytest.fixture
-def fake_openalgo(monkeypatch):
-    holder = {}
+def client():
+    return FakeClient()
 
-    def _api(**kwargs):
-        holder["api_kwargs"] = kwargs
-        holder["client"] = _StubClient()
-        return holder["client"]
 
-    monkeypatch.setitem(__import__("sys").modules, "openalgo", SimpleNamespace(api=_api))
-    return holder
+@pytest.fixture
+def broker(client):
+    return AngelOneBroker(client=client, instruments=_master(), dry_run=False)
 
 
 def test_broker_interface_raises_not_implemented():
@@ -96,152 +135,349 @@ def test_console_broker_basic_paths(capsys):
     assert "place_market_order" in out
 
 
-def test_openalgo_broker_import_error(monkeypatch):
-    monkeypatch.delitem(__import__("sys").modules, "openalgo", raising=False)
-    original_import = builtins.__import__
-
-    def _raise_on_openalgo(name, *args, **kwargs):
-        if name == "openalgo":
-            raise ImportError("missing")
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", _raise_on_openalgo)
-    with pytest.raises(RuntimeError, match="openalgo package not installed"):
-        OpenAlgoBroker(api_key="k", host="h")
+def test_dry_run_orders_never_reach_the_broker(client):
+    broker = AngelOneBroker(client=client, instruments=_master(), dry_run=True)
+    assert broker.place_stop_limit_order("NIFTY15DEC2625950CE", OrderSide.BUY, 2, 10.0, 10.5).startswith("DRY-SL-L-")
+    assert broker.place_market_order("NIFTY15DEC2625950CE", OrderSide.SELL, 2).startswith("DRY-MKT-")
+    assert broker.cancel_order("X") is True
+    assert broker.modify_stop_limit_order("X", "NIFTY15DEC2625950CE", OrderSide.BUY, 2, 10.0, 10.5) is True
+    assert client.placed == [] and client.cancelled == [] and client.modified == []
 
 
-def test_openalgo_broker_init_and_dry_run_order_paths(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    assert fake_openalgo["api_kwargs"] == {"api_key": "k", "host": "h"}
-    assert broker.place_stop_limit_order("NIFTYCE", OrderSide.BUY, 2, 10.0, 10.5).startswith("DRY-SL-L-")
-    assert broker.place_market_order("NIFTYCE", OrderSide.SELL, 2).startswith("DRY-MKT-")
+def test_live_stop_limit_and_market_orders_use_angel_one_parameters(broker, client):
+    order_id = broker.place_stop_limit_order("NIFTY15DEC2625950CE", OrderSide.BUY, 65, 120.0, 124.126)
 
-
-def test_openalgo_modify_does_not_confirm_unchanged_broker_order(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=False)
-    broker.client.modifyorder = lambda **kwargs: {"status": "success"}
-    broker.client.orderbook = lambda: {
-        "status": "success",
-        "data": {"orders": [{
-            "orderid": "SL-1",
-            "symbol": "NIFTY01DEC2625700PE",
-            "action": "SELL",
-            "order_status": "trigger pending",
-            "quantity": "65",
-            "trigger_price": 132.85,
-            "price": 131.85,
-        }]},
+    assert order_id == "OID-1"
+    assert client.placed[0] == {
+        "variety": "STOPLOSS",
+        "tradingsymbol": "NIFTY15DEC2625950CE",
+        "symboltoken": "1525950CE",
+        "transactiontype": "BUY",
+        "exchange": "NFO",
+        "ordertype": "STOPLOSS_LIMIT",
+        "producttype": "INTRADAY",
+        "duration": "DAY",
+        "price": "124.13",
+        "triggerprice": "120.00",
+        "squareoff": "0",
+        "stoploss": "0",
+        "quantity": "65",
     }
 
+    broker.place_market_order("NIFTY15DEC2625950CE", OrderSide.SELL, 65)
+    assert client.placed[1]["variety"] == "NORMAL"
+    assert client.placed[1]["ordertype"] == "MARKET"
+    assert client.placed[1]["price"] == "0.00"
+
+
+def test_order_without_id_or_with_api_error_is_reported(broker, client):
+    client.place_result = {}
+    with pytest.raises(RuntimeError, match="Order rejected"):
+        broker.place_market_order("NIFTY15DEC2625950CE", OrderSide.SELL, 1)
+
+    def reject(params):
+        raise AngelAPIError("RMS: insufficient funds", "AB1007")
+
+    client.place_order = reject
+    with pytest.raises(AngelAPIError, match="insufficient funds"):
+        broker.place_stop_limit_order("NIFTY15DEC2625950CE", OrderSide.BUY, 1, 1.0, 1.5)
+
+
+def test_unknown_symbol_cannot_be_ordered(broker, client):
+    with pytest.raises(LookupError, match="instrument master"):
+        broker.place_market_order("NIFTY15DEC2699999CE", OrderSide.SELL, 1)
+    assert client.placed == []
+
+
+def test_modify_does_not_confirm_unchanged_broker_order(broker, client):
+    client.orders = [SL_ORDER]
     assert not broker.modify_stop_limit_order(
-        "SL-1", "NIFTY01DEC2625700PE", OrderSide.SELL, 65, 161.80, 160.80
+        "SL-1", "NIFTY15DEC2625950PE", OrderSide.SELL, 65, 161.80, 160.80
     )
 
 
-def test_openalgo_modify_confirms_matching_broker_order(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=False)
-    broker.client.modifyorder = lambda **kwargs: {"status": "success"}
-    broker.client.orderbook = lambda: {
-        "status": "success",
-        "data": {"orders": [{
-            "orderid": "SL-1",
-            "symbol": "NIFTY01DEC2625700PE",
-            "action": "SELL",
-            "order_status": "trigger pending",
-            "quantity": "65",
-            "trigger_price": 161.80,
-            "price": 160.80,
-        }]},
-    }
+def test_modify_confirms_matching_broker_order(broker, client):
+    client.orders = [{**SL_ORDER, "triggerprice": "161.80", "price": "160.80"}]
+    client.modify_order = lambda params: client.modified.append(params) or {"orderid": "SL-1"}
 
     assert broker.modify_stop_limit_order(
-        "SL-1", "NIFTY01DEC2625700PE", OrderSide.SELL, 65, 161.80, 160.80
+        "SL-1", "NIFTY15DEC2625950PE", OrderSide.SELL, 65, 161.80, 160.80
     )
+    assert client.modified[0]["variety"] == "STOPLOSS"
+    assert client.modified[0]["ordertype"] == "STOPLOSS_LIMIT"
+    assert client.modified[0]["orderid"] == "SL-1"
+    assert client.modified[0]["triggerprice"] == "161.80"
 
 
-def test_openalgo_modify_does_not_confirm_unavailable_orderbook(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=False)
-    requests = []
-    broker.client.modifyorder = lambda **kwargs: requests.append(kwargs) or {"status": "success"}
-    broker.client.orderbook = lambda: {"status": "error"}
+def test_modify_does_not_confirm_unavailable_orderbook(broker, client):
+    client.orders = AngelAPIError("down")
 
     assert not broker.modify_stop_limit_order(
-        "SL-1", "NIFTY01DEC2625700PE", OrderSide.SELL, 65, 161.80, 160.80
+        "SL-1", "NIFTY15DEC2625950PE", OrderSide.SELL, 65, 161.80, 160.80
     )
-    assert requests == []
+    assert client.modified == []
 
 
-def test_openalgo_modify_does_not_confirm_mismatched_quantity(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=False)
-    broker.client.modifyorder = lambda **kwargs: {"status": "success"}
-    broker.client.orderbook = lambda: {
-        "status": "success",
-        "data": {"orders": [{
-            "orderid": "SL-1",
-            "symbol": "NIFTY01DEC2625700PE",
-            "action": "SELL",
-            "order_status": "trigger pending",
-            "quantity": "65.5",
-            "trigger_price": 161.80,
-            "price": 160.80,
-        }]},
-    }
+def test_modify_does_not_confirm_mismatched_quantity(broker, client):
+    client.orders = [{**SL_ORDER, "triggerprice": "161.80", "price": "160.80", "quantity": "130"}]
 
     assert not broker.modify_stop_limit_order(
-        "SL-1", "NIFTY01DEC2625700PE", OrderSide.SELL, 65, 161.80, 160.80
+        "SL-1", "NIFTY15DEC2625950PE", OrderSide.SELL, 65, 161.80, 160.80
     )
 
 
-def test_openalgo_modify_does_not_lower_manually_raised_sell_stop(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=False)
-    requests = []
-    broker.client.modifyorder = lambda **kwargs: requests.append(kwargs) or {"status": "success"}
-    broker.client.orderbook = lambda: {
-        "status": "success",
-        "data": {"orders": [{
-            "orderid": "SL-1",
-            "symbol": "NIFTY01DEC2625700PE",
-            "action": "SELL",
-            "order_status": "trigger pending",
-            "quantity": "65",
-            "trigger_price": 230.0,
-            "price": 229.0,
-        }]},
-    }
+def test_modify_does_not_lower_manually_raised_sell_stop(broker, client):
+    client.orders = [{**SL_ORDER, "triggerprice": "230", "price": "229"}]
 
-    broker.modify_stop_limit_order(
-        "SL-1", "NIFTY01DEC2625700PE", OrderSide.SELL, 65, 228.10, 227.10
-    )
+    broker.modify_stop_limit_order("SL-1", "NIFTY15DEC2625950PE", OrderSide.SELL, 65, 228.10, 227.10)
 
-    assert requests == []
+    assert client.modified == []
 
 
-def test_test_trading_broker_simulates_and_persists_without_openalgo_orders(
-    fake_openalgo,
-    monkeypatch,
-    tmp_path,
-):
+def test_cancel_uses_the_known_variety_or_tries_both(broker, client):
+    client.orders = [SL_ORDER]
+    assert broker.cancel_order("SL-1") is True
+    assert client.cancelled == [("SL-1", "STOPLOSS")]
+
+    client.cancelled.clear()
+    client.orders = []
+    client.reject_normal = False
+    assert broker.cancel_order("UNKNOWN") is True
+    assert client.cancelled == [("UNKNOWN", "STOPLOSS")]
+
+    def always_reject(order_id, variety):
+        client.cancelled.append((order_id, variety))
+        raise AngelAPIError("order not found")
+
+    client.cancelled.clear()
+    client.cancel_order = always_reject
+    assert broker.cancel_order("UNKNOWN") is False
+    assert client.cancelled == [("UNKNOWN", "STOPLOSS"), ("UNKNOWN", "NORMAL")]
+
+
+def test_order_status_open_orders_and_positions_use_dashboard_field_names(broker, client):
+    client.orders = [
+        SL_ORDER,
+        {**SL_ORDER, "orderid": "DONE-1", "status": "complete", "orderstatus": "complete", "averageprice": "150.5"},
+    ]
+    client.positions_data = [{
+        "tradingsymbol": "NIFTY15DEC2625950PE", "exchange": "NFO", "producttype": "INTRADAY",
+        "netqty": "65", "avgnetprice": "150", "ltp": "160", "pnl": "650", "symboltoken": "t",
+    }]
+
+    status = broker.get_order_status("DONE-1")
+    assert status["order_status"] == "complete" and status["average_price"] == 150.5
+    assert broker.get_order_status("MISSING") == {}
+    assert [order["orderid"] for order in broker.get_open_orders()] == ["SL-1"]
+
+    book = broker.get_position_book()
+    assert broker.position_book_available is True
+    assert book[0]["quantity"] == 65 and book[0]["average_price"] == 150.0 and book[0]["pnl"] == 650.0
+
+    client.orders = AngelAPIError("down")
+    client.positions_data = AngelAPIError("down")
+    assert broker.get_open_orders() is None
+    assert broker.get_order_status("DONE-1") == {}
+    assert broker.get_position_book() == []
+    assert broker.position_book_available is False
+
+
+def test_get_ltp_resolves_symbols_and_handles_failures(broker, client):
+    assert broker.get_ltp("NIFTY15DEC2625950CE") == 123.45
+    assert client.ltp_calls[-1] == ("NFO", "NIFTY15DEC2625950CE", "1525950CE")
+
+    client.ltp_data = {"ltp": 99.991}
+    assert broker.get_ltp("NIFTY") == 99.99
+    assert client.ltp_calls[-1] == ("NSE", "Nifty 50", "99926000")
+    assert broker.get_ltp("SENSEX") == 99.99
+    assert client.ltp_calls[-1] == ("BSE", "SENSEX", "99919000")
+
+    client.ltp_data = {}
+    assert broker.get_ltp("NIFTY") == 0.0
+    client.ltp_data = RuntimeError("oops")
+    assert broker.get_ltp("NIFTY") == 0.0
+    assert broker.get_ltp("NIFTY15DEC2699999CE") == 0.0
+
+
+def test_quote_rate_limit_backs_off_across_symbols(broker, client, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("core.broker.time_module.monotonic", lambda: clock[0])
+    client.ltp_data = AngelAPIError("Access denied because of exceeding access rate")
+
+    assert broker.get_ltp("NIFTY15DEC2625950CE") == 0.0
+    assert broker.get_ltp("NIFTY15DEC2626000CE") == 0.0
+    assert len(client.ltp_calls) == 1
+
+    clock[0] += 5.0
+    client.ltp_data = {"ltp": 123.45}
+    assert broker.get_ltp("NIFTY15DEC2626000CE") == 123.45
+
+
+def test_history_maps_interval_and_dates_and_returns_candles(broker, client):
+    df = broker.fetch_history("NIFTY", "NSE_INDEX", "3m", "2026-08-01", "2026-08-08")
+
+    assert client.candle_calls == [("NSE", "99926000", "THREE_MINUTE", "2026-08-01 09:00", "2026-08-08 15:30")]
+    assert list(df.columns) == ["datetime", "open", "high", "low", "close", "volume"]
+    assert len(df) == 1 and df["close"].iloc[0] == 1.5
+
+    broker.fetch_history("NIFTY15DEC2625950CE", "NFO", "1m", "2026-08-10 09:15", "2026-08-10 10:00")
+    assert client.candle_calls[-1][1:] == ("1525950CE", "ONE_MINUTE", "2026-08-10 09:15", "2026-08-10 10:00")
+
+
+def test_history_rejects_empty_and_unsupported_requests(broker, client):
+    client.candle_rows = []
+    with pytest.raises(RuntimeError, match="No history data"):
+        broker.fetch_history("NIFTY", "NSE_INDEX", "3m", "2026-08-01", "2026-08-08")
+    with pytest.raises(RuntimeError, match="Unsupported history interval"):
+        broker.fetch_history("NIFTY", "NSE_INDEX", "7m", "2026-08-01", "2026-08-08")
+
+
+def test_history_retries_a_failed_request_once(broker, client, monkeypatch, tmp_path):
+    rows = client.candle_rows
+    attempts = []
+
+    def flaky(*args):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise AngelAPIError("Angel One request failed: timed out")
+        return rows
+
+    client.candles = flaky
+    monkeypatch.setattr("core.broker.time_module.sleep", lambda _delay: None)
     monkeypatch.setenv("LOGS_DIR", str(tmp_path))
-    broker = TestTradingBroker(
-        api_key="k",
-        host="h",
+
+    assert not broker.fetch_history("NIFTY", "NSE_INDEX", "3m", "2026-08-01", "2026-08-08").empty
+    assert len(attempts) == 2
+
+
+def test_history_gate_spaces_requests_and_shares_cooldown(monkeypatch, tmp_path, client):
+    monkeypatch.setenv("LOGS_DIR", str(tmp_path))
+    clock = [1000.0]
+    waits = []
+    monkeypatch.setattr("core.broker.time_module.time", lambda: clock[0])
+
+    def advance(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr("core.broker.time_module.sleep", advance)
+    first = AngelOneBroker(client=client, instruments=_master())
+    second = AngelOneBroker(client=client, instruments=_master())
+    first._history_request_gate()
+    second._history_request_gate()
+    assert waits == [0.5]
+    first._history_request_gate(cooldown=30)
+    with pytest.raises(RuntimeError, match="cooldown active across"):
+        second._history_request_gate()
+    clock[0] += 31
+    second._history_request_gate()
+
+
+def test_history_backs_off_after_rate_limit(monkeypatch, tmp_path, broker, client):
+    monkeypatch.setenv("LOGS_DIR", str(tmp_path))
+    now = [100.0]
+    monkeypatch.setattr("core.broker.time_module.monotonic", lambda: now[0])
+    monkeypatch.setattr("core.broker.time_module.time", lambda: now[0])
+    monkeypatch.setattr("core.broker.time_module.sleep", lambda _delay: None)
+    rows = client.candle_rows
+    client.candle_rows = AngelAPIError("Access denied because of exceeding access rate")
+
+    with pytest.raises(AngelAPIError):
+        broker.fetch_history("NIFTY", "NSE_INDEX", "3m", "2026-08-10", "2026-08-10")
+    with pytest.raises(RuntimeError, match="cooldown active"):
+        broker.fetch_history("NIFTY", "NSE_INDEX", "3m", "2026-08-10", "2026-08-10")
+    assert len(client.candle_calls) == 1
+
+    now[0] += 10.0
+    client.candle_rows = rows
+    assert not broker.fetch_history("NIFTY", "NSE_INDEX", "3m", "2026-08-10", "2026-08-10").empty
+    assert broker._history_rate_limit_streak == 0
+
+
+def test_exchange_inference():
+    broker = AngelOneBroker(client=FakeClient(), instruments=_master(), exchange_options="OPTX")
+    assert broker._infer_exchange("ANYCE") == "OPTX"
+    assert broker._infer_exchange("ANYPE") == "OPTX"
+    assert broker._infer_exchange("NIFTY") == "NSE_INDEX"
+    assert broker._infer_exchange("SENSEX") == "BSE_INDEX"
+
+
+def test_nearest_expiry_skips_the_trade_day_and_honours_monthly_policy(broker):
+    assert broker.resolve_nearest_expiry("NIFTY", date(2026, 12, 8), 25950, 50) == date(2026, 12, 15)
+    assert broker.resolve_nearest_expiry("NIFTY", date(2026, 12, 15), 25950, 50) == date(2026, 12, 22)
+    assert broker.resolve_nearest_expiry(
+        "NIFTY", date(2026, 12, 8), 25950, 50, expiry_policy="monthly"
+    ) == date(2026, 12, 29)
+    assert broker.resolve_nearest_expiry("NIFTY", date(2026, 12, 29), 25950, 50) is None
+    assert broker.resolve_nearest_expiry("NIFTY", date(2026, 12, 8), 40000, 50) is None
+
+
+def test_search_symbols_returns_rows_the_contract_selector_understands(broker):
+    rows = broker.search_symbols("NIFTY 25950 CE", "NFO")
+
+    assert {row["symbol"] for row in rows} == {
+        "NIFTY15DEC2625950CE", "NIFTY22DEC2625950CE", "NIFTY29DEC2625950CE",
+    }
+    expiry, contract = select_option_contract(rows, "NIFTY", 25950, "CE", date(2026, 12, 8))
+    assert expiry == date(2026, 12, 15)
+    assert contract["symbol"] == "NIFTY15DEC2625950CE"
+    assert broker.search_symbols("", "NFO") == []
+    assert len(broker.search_symbols("NIFTY", "NFO")) == 18
+
+
+def test_index_profile_comes_from_the_instrument_master(broker, monkeypatch):
+    for name in ("STRIKE_STEP", "OPTION_LOT_SIZE", "EXPIRY_WEEKDAY"):
+        monkeypatch.delenv(f"NIFTY_{name}", raising=False)
+
+    assert broker.discover_index_profile("Nifty 50") == {
+        "spot_symbol": "NIFTY",
+        "option_index_symbol": "NIFTY",
+        "exchange_spot": "NSE_INDEX",
+        "exchange_options": "NFO",
+        "strike_step": 50,
+        "option_lot_size": 65,
+        "weekly_expiry_weekday": 1,
+    }
+    monkeypatch.setenv("NIFTY_OPTION_LOT_SIZE", "75")
+    assert broker.discover_index_profile("NIFTY")["option_lot_size"] == 75
+
+
+def test_index_profile_falls_back_for_known_scripts_and_rejects_unknown_ones(broker, monkeypatch, caplog):
+    for name in ("STRIKE_STEP", "OPTION_LOT_SIZE", "EXPIRY_WEEKDAY"):
+        monkeypatch.delenv(f"SENSEX_{name}", raising=False)
+
+    with caplog.at_level("WARNING"):
+        profile = broker.discover_index_profile("SENSEX")
+    assert (profile["strike_step"], profile["option_lot_size"], profile["exchange_options"]) == (100, 20, "BFO")
+    assert "using configured index defaults" in caplog.text
+
+    with pytest.raises(RuntimeError, match="Could not discover instrument metadata"):
+        broker.discover_index_profile("MYSTERY")
+
+
+def test_test_trading_broker_simulates_and_persists_without_real_orders(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("LOGS_DIR", str(tmp_path))
+    kwargs = dict(
+        client=client,
+        instruments=_master(),
         instrument_id="instrument-7",
         instrument_name="NIFTY Test",
     )
+    broker = TestTradingBroker(**kwargs)
 
-    entry_id = broker.place_stop_limit_order("NIFTYCE", OrderSide.BUY, 2, 120.0, 124.0)
+    entry_id = broker.place_stop_limit_order("NIFTY15DEC2625950CE", OrderSide.BUY, 2, 120.0, 124.0)
     assert broker.get_order_status(entry_id)["order_status"] == "complete"
     assert broker.get_position_book()[0]["quantity"] == 2
-    assert fake_openalgo["client"].last_placeorder_kwargs is None
+    assert client.placed == []
 
-    fake_openalgo["client"].quotes_response = {"status": "success", "data": {"ltp": 130.0}}
-    broker.get_ltp("NIFTYCE")
+    client.ltp_data = {"ltp": 130.0}
+    broker.get_ltp("NIFTY15DEC2625950CE")
     assert broker.get_position_book()[0]["pnl"] == 13.1
 
-    exit_id = broker.place_market_order("NIFTYCE", OrderSide.SELL, 2)
+    exit_id = broker.place_market_order("NIFTY15DEC2625950CE", OrderSide.SELL, 2)
     assert broker.get_order_status(exit_id)["order_status"] == "complete"
     assert broker.get_position_book() == []
-    assert fake_openalgo["client"].last_placeorder_kwargs is None
+    assert client.placed == []
 
     payload = json.loads((tmp_path / "test_trading_instrument-7.json").read_text())
     assert payload["execution_mode"] == "TEST"
@@ -249,677 +485,42 @@ def test_test_trading_broker_simulates_and_persists_without_openalgo_orders(
     assert payload["trades"][0]["pnl"] == 13.1
     assert all(order["execution_mode"] == "TEST" for order in payload["orders"])
 
-    restored = TestTradingBroker(
-        api_key="k",
-        host="h",
-        instrument_id="instrument-7",
-        instrument_name="NIFTY Test",
-    )
+    restored = TestTradingBroker(**kwargs)
     assert restored.get_position_book() == []
     assert len(restored._trades) == 1
 
 
-def test_test_trading_broker_deduplicates_repeated_alerts_across_restarts(
-    fake_openalgo,
-    monkeypatch,
-    tmp_path,
-):
+def test_test_trading_broker_deduplicates_repeated_alerts_across_restarts(client, monkeypatch, tmp_path):
     monkeypatch.setenv("LOGS_DIR", str(tmp_path))
-    broker = TestTradingBroker(
-        api_key="k",
-        host="h",
+    kwargs = dict(
+        client=client,
+        instruments=_master(),
         instrument_id="instrument-7",
         instrument_name="NIFTY Test",
     )
+    broker = TestTradingBroker(**kwargs)
     timestamp = pd.Timestamp("2026-11-23 09:20:00").to_pydatetime()
 
     broker.record_alert(timestamp, "RISK", "HD contracts not locked")
     broker.record_alert(timestamp, "RISK", "HD contracts not locked")
     broker.record_alert(timestamp, "ATM_LOCK", "Contracts locked")
     broker.record_alert(timestamp.replace(hour=13, minute=42), "ATM_LOCK", "Contracts locked")
+    broker.record_alert(
+        timestamp.replace(hour=13, minute=42),
+        "ATM_LOCK",
+        "Contracts locked | checked at 13:42",
+    )
 
     state_path = tmp_path / "test_trading_instrument-7.json"
     payload = json.loads(state_path.read_text())
     payload["alerts"].append({**payload["alerts"][0], "id": "instrument-7-duplicate"})
     state_path.write_text(json.dumps(payload))
 
-    restored = TestTradingBroker(
-        api_key="k",
-        host="h",
-        instrument_id="instrument-7",
-        instrument_name="NIFTY Test",
-    )
+    restored = TestTradingBroker(**kwargs)
     restored.record_alert(timestamp, "RISK", "HD contracts not locked")
 
     payload = json.loads(state_path.read_text())
-    assert len(payload["alerts"]) == 2
-
-
-def test_openalgo_broker_fetches_chain_for_selected_expiry(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-
-    chain = broker.fetch_option_chain("NIFTY", "NSE_INDEX", "22OCT26")
-
-    assert chain == fake_openalgo["client"].optionchain_response
-    assert fake_openalgo["client"].last_optionchain_kwargs == {
-        "underlying": "NIFTY",
-        "exchange": "NSE_INDEX",
-        "expiry_date": "22OCT26",
-    }
-
-
-def test_openalgo_broker_fetches_chain_through_rest_when_sdk_lacks_method(fake_openalgo, monkeypatch):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.optionchain = None
-    client.base_url = "http://openalgo:5000/api/v1/"
-    client.api_key = "test-key"
-    expected_response = {
-        "status": "success",
-        "chain": [
-            {"strike": 25000, "ce": {"symbol": "NIFTYCE", "ltp": 150}, "pe": None},
-        ],
-    }
-    request = {}
-
-    class _Response:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return expected_response
-
-    def _post(url, *, json, timeout):
-        request.update(url=url, json=json, timeout=timeout)
-        return _Response()
-
-    monkeypatch.setattr("core.broker.requests.post", _post)
-
-    chain = broker.fetch_option_chain("NIFTY", "NSE_INDEX", "22OCT26")
-
-    assert chain == expected_response
-    assert request == {
-        "url": "http://openalgo:5000/api/v1/optionchain",
-        "json": {
-            "apikey": "test-key",
-            "underlying": "NIFTY",
-            "exchange": "NSE_INDEX",
-            "expiry_date": "22OCT26",
-        },
-        "timeout": 15,
-    }
-
-
-def test_openalgo_broker_searches_symbols_through_rest_when_sdk_lacks_method(
-    fake_openalgo,
-    monkeypatch,
-):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.base_url = "http://openalgo:5000/api/v1/"
-    client.api_key = "test-key"
-    expected_data = [
-        {
-            "symbol": "NIFTY24NOV2625300CE",
-            "name": "NIFTY",
-            "strike": 25300,
-            "instrumenttype": "CE",
-            "expiry": "24-NOV-26",
-        }
-    ]
-    request = {}
-
-    class _Response:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"status": "success", "data": expected_data}
-
-    def _post(url, *, json, timeout):
-        request.update(url=url, json=json, timeout=timeout)
-        return _Response()
-
-    monkeypatch.setattr("core.broker.requests.post", _post)
-
-    data = broker.search_symbols("NIFTY 25300 CE", "NFO")
-
-    assert data == expected_data
-    assert request == {
-        "url": "http://openalgo:5000/api/v1/search",
-        "json": {
-            "apikey": "test-key",
-            "query": "NIFTY 25300 CE",
-            "exchange": "NFO",
-        },
-        "timeout": 15,
-    }
-
-
-def test_openalgo_broker_option_chain_failure_is_reported(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    fake_openalgo["client"].optionchain_response = {
-        "status": "error",
-        "message": "no chain",
-    }
-
-    with pytest.raises(RuntimeError, match="option chain request failed"):
-        broker.fetch_option_chain("NIFTY", "NSE_INDEX", "22OCT26")
-
-
-def test_openalgo_broker_explains_missing_option_chain_endpoint(fake_openalgo, monkeypatch):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.optionchain = None
-    client.base_url = "http://openalgo:5000/api/v1/"
-    client.api_key = "test-key"
-
-    class _Response:
-        def raise_for_status(self):
-            response = requests.Response()
-            response.status_code = 404
-            raise requests.HTTPError("404 Client Error", response=response)
-
-    monkeypatch.setattr("core.broker.requests.post", lambda *_args, **_kwargs: _Response())
-
-    with pytest.raises(RuntimeError, match="does not expose the option-chain API"):
-        broker.fetch_option_chain("NIFTY", "NSE_INDEX", "24NOV26")
-
-
-def test_openalgo_broker_get_ltp_paths(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-
-    client.quotes_response = {"status": "success", "data": {"ltp": 100.126}}
-    assert broker.get_ltp("NIFTY08AUG2625000CE") == 100.13
-
-    client.quotes_response = {"status": "success", "ltp": 99.991}
-    assert broker.get_ltp("NIFTY") == 99.99
-
-    client.quotes_response = {"status": "error", "message": "bad"}
-    assert broker.get_ltp("NIFTY") == 0.0
-
-    def _boom(*_args, **_kwargs):
-        raise RuntimeError("oops")
-
-    client.quotes = _boom
-    assert broker.get_ltp("NIFTY") == 0.0
-
-
-def test_openalgo_broker_backs_off_after_quote_rate_limit(fake_openalgo, monkeypatch):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    clock = [100.0]
-    calls = [0]
-    monkeypatch.setattr("core.broker.time_module.monotonic", lambda: clock[0])
-
-    def _rate_limited_quotes(*_args, **_kwargs):
-        calls[0] += 1
-        return {"status": "error", "message": "HTTP 429 Too Many Requests"}
-
-    client.quotes = _rate_limited_quotes
-    symbol = "NIFTY08AUG2625000CE"
-
-    assert broker.get_ltp(symbol) == 0.0
-    assert broker.get_ltp(symbol) == 0.0
-    assert calls[0] == 1
-
-    clock[0] += 5.0
-    assert broker.get_ltp(symbol) == 0.0
-    assert calls[0] == 2
-    assert broker.get_ltp(symbol) == 0.0
-    assert calls[0] == 2
-
-    clock[0] += 10.0
-    client.quotes = lambda *_args, **_kwargs: {
-        "status": "success",
-        "data": {"ltp": 123.45},
-    }
-    assert broker.get_ltp(symbol) == 123.45
-    assert broker.get_ltp(symbol) == 123.45
-
-
-def test_openalgo_broker_backs_off_after_angel_403_rate_limit_across_symbols(
-    fake_openalgo, monkeypatch
-):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    clock = [100.0]
-    calls = []
-    monkeypatch.setattr("core.broker.time_module.monotonic", lambda: clock[0])
-
-    def _rate_limited_quotes(symbol, **_kwargs):
-        calls.append(symbol)
-        return {
-            "status": "error",
-            "message": "HTTP 403 Angel API rate limit exceeded. Please retry shortly.",
-        }
-
-    client.quotes = _rate_limited_quotes
-
-    assert broker.get_ltp("NIFTY08AUG2625000CE") == 0.0
-    assert broker.get_ltp("BANKNIFTY08AUG2655000CE") == 0.0
-    assert calls == ["NIFTY08AUG2625000CE"]
-
-    clock[0] += 5.0
-    client.quotes = lambda **_kwargs: {"status": "success", "data": {"ltp": 123.45}}
-    assert broker.get_ltp("BANKNIFTY08AUG2655000CE") == 123.45
-
-
-def test_openalgo_broker_backs_off_when_quote_sdk_raises_rate_limit(
-    fake_openalgo, monkeypatch
-):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    clock = [100.0]
-    calls = [0]
-    monkeypatch.setattr("core.broker.time_module.monotonic", lambda: clock[0])
-
-    def _rate_limited_quotes(*_args, **_kwargs):
-        calls[0] += 1
-        raise RuntimeError("Angel API rate limit exceeded")
-
-    client.quotes = _rate_limited_quotes
-
-    assert broker.get_ltp("NIFTY08AUG2625000CE") == 0.0
-    assert broker.get_ltp("NIFTY08AUG2625000CE") == 0.0
-    assert calls[0] == 1
-
-
-def test_openalgo_broker_stops_expiry_probes_during_quote_backoff(
-    fake_openalgo, monkeypatch
-):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    calls = []
-    monkeypatch.setattr("core.broker.time_module.monotonic", lambda: 100.0)
-
-    def _rate_limited_quotes(symbol, **_kwargs):
-        calls.append(symbol)
-        return {"status": "error", "message": "Angel API rate limit exceeded"}
-
-    client.quotes = _rate_limited_quotes
-
-    assert broker._quote_symbol_exists("NIFTY08AUG2625000CE") is False
-    assert broker._quote_symbol_exists("NIFTY08AUG2625000PE") is False
-    assert calls == ["NIFTY08AUG2625000CE"]
-
-
-def test_openalgo_broker_latches_positionbook_auth_failure(fake_openalgo, caplog):
-    broker = OpenAlgoBroker(api_key="k", host="h")
-    client = fake_openalgo["client"]
-    calls = 0
-
-    def _positionbook():
-        nonlocal calls
-        calls += 1
-        return {"status": "error", "message": 'HTTP 403: {"message":"Invalid openalgo apikey"}'}
-
-    client.positionbook = _positionbook
-    with caplog.at_level("ERROR"):
-        assert broker.get_position_book() == []
-        assert broker.get_position_book() == []
-
-    assert calls == 1
-    assert broker.position_book_available is False
-    assert caplog.text.count("positionbook authorization failed") == 1
-
-
-def test_openalgo_broker_live_order_and_extract_paths(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=False)
-    client = fake_openalgo["client"]
-
-    oid = broker.place_stop_limit_order("NIFTY08AUG2625000CE", OrderSide.BUY, 2, 12.0, 12.5)
-    assert oid == "OID-1"
-    assert client.last_placeorder_kwargs["price_type"] == "SL"
-
-    client.placeorder_response = {"status": "success", "data": {"orderid": "OID-2"}}
-    oid2 = broker.place_market_order("NIFTY", OrderSide.SELL, 3)
-    assert oid2 == "OID-2"
-    assert client.last_placeorder_kwargs["price_type"] == "MARKET"
-
-    client.placeorder_response = "OID-3"
-    assert broker.place_market_order("NIFTY", OrderSide.SELL, 1) == "OID-3"
-
-    client.placeorder_response = {"status": "error", "reason": "rejected"}
-    with pytest.raises(RuntimeError, match="Order rejected"):
-        broker.place_market_order("NIFTY", OrderSide.SELL, 1)
-
-    def _raise(*_args, **_kwargs):
-        raise ValueError("fail")
-
-    client.placeorder = _raise
-    with pytest.raises(ValueError, match="fail"):
-        broker.place_stop_limit_order("NIFTY", OrderSide.BUY, 1, 1.0, 1.5)
-
-    with pytest.raises(ValueError, match="fail"):
-        broker.place_market_order("NIFTY", OrderSide.SELL, 1)
-
-
-def test_openalgo_fetch_history_paths(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h")
-    client = fake_openalgo["client"]
-
-    df = broker.fetch_history("NIFTY", "NFO", "3m", "2026-08-01", "2026-08-08")
-    assert not df.empty
-
-    client.history_response = {"status": "error"}
-    with pytest.raises(RuntimeError, match="history returned error"):
-        broker.fetch_history("NIFTY", "NFO", "3m", "2026-08-01", "2026-08-08")
-
-    client.history_response = pd.DataFrame()
-    with pytest.raises(RuntimeError, match="No history data"):
-        broker.fetch_history("NIFTY", "NFO", "3m", "2026-08-01", "2026-08-08")
-
-
-def test_openalgo_fetch_history_retries_transient_timeout(monkeypatch, fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h")
-    client = fake_openalgo["client"]
-    original_history = client.history
-    attempts = 0
-
-    def flaky_history(**kwargs):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise requests.exceptions.ReadTimeout("timed out")
-        return original_history(**kwargs)
-
-    client.history = flaky_history
-    monkeypatch.setattr("core.broker.time_module.sleep", lambda _delay: None)
-
-    data = broker.fetch_history("NIFTY", "NFO", "3m", "2026-08-01", "2026-08-08")
-
-    assert not data.empty
-    assert attempts == 2
-
-
-def test_openalgo_fetch_history_backs_off_after_rate_limit(monkeypatch, fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h")
-    client = fake_openalgo["client"]
-    now = [100.0]
-    attempts = 0
-    success_response = client.history_response
-
-    def rate_limited_history(**kwargs):
-        nonlocal attempts
-        attempts += 1
-        return {"status": "error", "message": "Too many requests"}
-
-    client.history = rate_limited_history
-    monkeypatch.setattr("core.broker.time_module.monotonic", lambda: now[0])
-
-    with pytest.raises(RuntimeError, match="history returned error"):
-        broker.fetch_history("NIFTY", "NFO", "3m", "2026-08-10", "2026-08-10")
-    with pytest.raises(RuntimeError, match="cooldown active"):
-        broker.fetch_history("NIFTY", "NFO", "3m", "2026-08-10", "2026-08-10")
-    assert attempts == 1
-
-    now[0] += 10.0
-    client.history = lambda **_kwargs: success_response
-    assert not broker.fetch_history("NIFTY", "NFO", "3m", "2026-08-10", "2026-08-10").empty
-    assert broker._history_rate_limit_streak == 0
-
-
-def test_openalgo_exchange_inference(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", exchange_options="OPTX")
-    assert broker._infer_exchange("ANYCE") == "OPTX"
-    assert broker._infer_exchange("ANYPE") == "OPTX"
-    assert broker._infer_exchange("NIFTY") == "NSE_INDEX"
-    assert broker._infer_exchange("SENSEX") == "BSE_INDEX"
-
-
-def test_discover_index_profile_from_optionchain(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.optionchain_response = {
-        "status": "success",
-        "data": {
-            "underlying": "NIFTY",
-            "lot_size": 65,
-            "records": [
-                {"expiry": "2026-08-11", "strike": 25000},
-                {"expiry": "2026-08-11", "strike": 25050},
-                {"expiry": "2026-08-11", "strike": 25100},
-            ],
-        },
-    }
-
-    profile = broker.discover_index_profile("Nifty")
-    assert profile["spot_symbol"] == "NIFTY"
-    assert profile["option_index_symbol"] == "NIFTY"
-    assert profile["exchange_spot"] == "NSE_INDEX"
-    assert profile["exchange_options"] == "NFO"
-    assert profile["strike_step"] == 50
-    assert profile["option_lot_size"] == 65
-    assert profile["weekly_expiry_weekday"] == 1
-
-
-def test_discover_index_profile_alias_banknifty(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.optionchain_response = {
-        "status": "success",
-        "data": {
-            "underlying": "BANKNIFTY",
-            "market_lot": 30,
-            "records": [
-                {"expiry": "2026-08-13", "strike": 56000},
-                {"expiry": "2026-08-13", "strike": 56100},
-            ],
-        },
-    }
-
-    profile = broker.discover_index_profile("NIFTY BANK")
-    assert profile["spot_symbol"] == "BANKNIFTY"
-    assert profile["option_index_symbol"] == "BANKNIFTY"
-    assert profile["exchange_spot"] == "NSE_INDEX"
-    assert profile["exchange_options"] == "NFO"
-    assert profile["strike_step"] == 100
-    assert profile["option_lot_size"] == 30
-    assert profile["weekly_expiry_weekday"] == 3
-
-
-def test_discover_index_profile_uses_known_defaults_when_payload_not_found(fake_openalgo, caplog):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.optionchain_response = {"status": "error", "message": "missing"}
-
-    with caplog.at_level("WARNING"):
-        profile = broker.discover_index_profile("NIFTY")
-
-    assert profile["spot_symbol"] == "NIFTY"
-    assert profile["option_index_symbol"] == "NIFTY"
-    assert profile["exchange_spot"] == "NSE_INDEX"
-    assert profile["exchange_options"] == "NFO"
-    assert profile["strike_step"] == 50
-    assert profile["option_lot_size"] == 65
-    assert "metadata discovery unavailable" in caplog.text
-
-
-def test_discover_index_profile_falls_back_when_strike_missing_for_known_script(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.optionchain_response = {
-        "status": "success",
-        "data": {"underlying": "NIFTY", "lot_size": 65, "records": [{"expiry": "2026-08-11"}]},
-    }
-
-    profile = broker.discover_index_profile("NIFTY")
-    assert profile["strike_step"] == 50
-    assert profile["option_lot_size"] == 65
-
-
-def test_discover_index_profile_falls_back_when_lot_missing_for_known_script(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.optionchain_response = {
-        "status": "success",
-        "data": {
-            "underlying": "NIFTY",
-            "records": [{"expiry": "2026-08-11", "strike": 25000}, {"expiry": "2026-08-11", "strike": 25050}],
-        },
-    }
-
-    profile = broker.discover_index_profile("NIFTY")
-    assert profile["strike_step"] == 50
-    assert profile["option_lot_size"] == 65
-
-
-def test_discover_index_profile_requires_strike_step_for_unknown_script(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.optionchain_response = {
-        "status": "success",
-        "data": {"underlying": "MIDCAP", "lot_size": 10, "records": [{"expiry": "2026-08-11"}]},
-    }
-
-    with pytest.raises(RuntimeError, match="strike-step"):
-        broker.discover_index_profile("MIDCAP")
-
-
-def test_discover_index_profile_requires_lot_size_for_unknown_script(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.optionchain_response = {
-        "status": "success",
-        "data": {
-            "underlying": "MIDCAP",
-            "records": [{"expiry": "2026-08-11", "strike": 25000}, {"expiry": "2026-08-11", "strike": 25050}],
-        },
-    }
-
-    with pytest.raises(RuntimeError, match="lot-size"):
-        broker.discover_index_profile("MIDCAP")
-
-
-def test_discover_payload_handles_method_errors_and_later_success(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-
-    class _Client:
-        def optionchain(self, **kwargs):
-            raise RuntimeError("boom")
-
-        def searchscrip(self, **kwargs):
-            return {"status": "error"}
-
-        def search(self, **kwargs):
-            return None
-
-        def instruments(self, **kwargs):
-            return {"status": "success", "data": {"lot_size": 10, "strike_step": 100}}
-
-    broker.client = _Client()
-    payload, err = broker._discover_payload("NIFTY", "NSE_INDEX", "NFO")
-    assert err is None
-    assert isinstance(payload, dict)
-    assert payload["status"] == "success"
-
-
-def test_discover_index_profile_optionchain_with_expiry_date_required(fake_openalgo, caplog):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-
-    def _optionchain(**kwargs):
-        if "expiry_date" not in kwargs:
-            raise TypeError("missing required argument: expiry_date")
-        return {
-            "status": "success",
-            "data": {
-                "Underlying": "NIFTY",
-                "LotSize": "65",
-                "StrikeInterval": "50",
-            },
-        }
-
-    def _expiry(**kwargs):
-        return {
-            "status": "success",
-            "data": [{"Expiry": "2026-08-11"}],
-        }
-
-    client.optionchain = _optionchain
-    client.expiry = _expiry
-
-    caplog.clear()
-    profile = broker.discover_index_profile("NIFTY")
-
-    assert profile["spot_symbol"] == "NIFTY"
-    assert profile["option_index_symbol"] == "NIFTY"
-    assert profile["strike_step"] == 50
-    assert profile["option_lot_size"] == 65
-    assert "missing strike/lot metadata" not in caplog.text
-
-
-def test_discover_index_profile_full_known_fallback_logs_info_not_warning(fake_openalgo, caplog):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-    client = fake_openalgo["client"]
-    client.optionchain_response = {
-        "status": "success",
-        "data": {"underlying": "NIFTY", "lotsize": None, "strike": None},
-    }
-
-    with caplog.at_level("INFO"):
-        profile = broker.discover_index_profile("NIFTY")
-
-    assert profile["strike_step"] == 50
-    assert profile["option_lot_size"] == 65
-    # For known scripts with both fields missing, this should be informational, not warning noise.
-    warns = [r for r in caplog.records if r.levelname == "WARNING" and "missing strike/lot metadata" in r.message]
-    infos = [r for r in caplog.records if r.levelname == "INFO" and "missing strike/lot metadata" in r.message]
-    assert not warns
-    assert infos
-
-
-def test_discovery_helper_parsers_cover_edge_cases(fake_openalgo):
-    broker = OpenAlgoBroker(api_key="k", host="h", dry_run=True)
-
-    assert broker._normalize_script_name("nifty 50") == "NIFTY"
-    assert broker._normalize_script_name("Nifty-Bank") == "BANKNIFTY"
-    assert broker._symbol_aliases("UNKNOWN") == ["UNKNOWN"]
-
-    assert broker._is_usable_payload(None) is False
-    assert broker._is_usable_payload({"status": "error"}) is False
-    assert broker._is_usable_payload({"status": "success"}) is True
-
-    assert broker._coerce_number("1,234.5") == 1234.5
-    assert broker._coerce_number("abc") is None
-    assert broker._coerce_number(object()) is None
-
-    numeric = broker._extract_numeric_fields({"data": [{"lotsize": "65"}, {"marketlot": 30}, {"lot_size": "x"}]})
-    assert numeric["lot_size"] == 65
-    assert numeric["market_lot"] == 30
-
-    numeric_ci = broker._extract_numeric_fields({"data": [{"LotSize": "65"}, {"MarketLot": "30"}]})
-    assert numeric_ci["lot_size"] == 65
-    assert numeric_ci["market_lot"] == 30
-
-    assert broker._extract_strike_step({"strike_interval": "50"}) == 50
-    assert broker._extract_strike_step({"StrikeInterval": "100"}) == 100
-    assert broker._extract_strike_step({"data": [{"strike": 25000}, {"strike": 25100}]}) == 100
-    assert broker._extract_strike_step({"data": [[25000, 25050, 25100]]}) == 50
-    assert broker._extract_strike_step({"data": [{"strike": 25000}]}) is None
-
-    assert broker._extract_symbol({"data": [{"name": "NIFTY 50"}]}) == "NIFTY"
-    assert broker._extract_symbol({"data": [{"name": "OTHER"}]}) is None
-
-    assert broker._extract_option_root({"data": [{"underlying_symbol": "Nifty"}]}) == "NIFTY"
-    assert broker._extract_option_root(["noop", 1]) is None
-    assert broker._infer_index_root("NIFTY11AUG2625100CE") == "NIFTY"
-    assert broker._infer_index_root("Nifty Bank") == "BANKNIFTY"
-    assert broker._infer_index_root("SENSEX10SEP2682700PE") == "SENSEX"
-    assert broker._infer_index_root("   ") is None
-    assert broker._infer_index_root("random") is None
-
-    assert broker._extract_weekly_expiry_weekday({"data": [{"expiry_weekday": 4}]}) == 4
-    assert broker._extract_weekly_expiry_weekday({"data": [{"exp": ""}]}) == 1
-    assert broker._extract_weekly_expiry_weekday(["11-08-2026", "18-08-2026"]) == 1
-
-    assert broker._parse_date("11-08-2026") is not None
-    assert broker._parse_date("11Aug26") is not None
-    assert broker._parse_date(123) is None
-    assert broker._parse_date("") is None
-    assert broker._parse_date("invalid") is None
+    assert len(payload["alerts"]) == 3
 
 
 def test_historical_replay_broker_paths():
@@ -943,3 +544,5 @@ def test_historical_replay_broker_paths():
         pd.Series({"open": 149.0, "high": 153.0, "low": 149.0, "close": 151.95}),
     )
     assert broker.simulate_stop_limit_fill("SYM", 148.35, 148.85) is None
+
+

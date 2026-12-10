@@ -11,8 +11,8 @@ interface CardProps {
 export const Card: React.FC<CardProps> = ({ children, className, hoverable = false }) => (
   <div
     className={clsx(
-      'bg-gradient-to-br from-bg-surface to-bg-tertiary border border-bg-tertiary/50 rounded-xl p-4 shadow-card',
-      hoverable && 'hover:shadow-card-hover hover:border-accent-cyan/50 cursor-pointer transition-all duration-300',
+      'bg-bg-surface border border-bg-tertiary rounded-md p-4',
+      hoverable && 'hover:border-text-tertiary/60 cursor-pointer transition-colors',
       className
     )}
   >
@@ -47,13 +47,13 @@ export const MetricCard: React.FC<MetricCardProps> = ({
 
   return (
     <Card>
-      <div className="flex items-start justify-between mb-2">
-        <div className="text-xs uppercase tracking-wider text-text-secondary font-semibold">
+      <div className="flex items-start justify-between mb-3">
+        <div className="text-[11px] uppercase tracking-wide text-text-tertiary font-medium">
           {label}
         </div>
         {icon && <span className="text-text-tertiary">{icon}</span>}
       </div>
-      <div className={clsx('text-3xl font-bold mb-1', colorClasses[color])}>
+      <div className={clsx('text-2xl font-semibold tabular-nums tracking-tight mb-1', colorClasses[color])}>
         {value}
       </div>
       {sublabel && (
@@ -99,7 +99,7 @@ export const Badge: React.FC<BadgeProps> = ({
   return (
     <span
       className={clsx(
-        'inline-flex items-center gap-1.5 border rounded-full font-medium',
+        'inline-flex items-center gap-1.5 border rounded font-medium',
         variants[variant],
         sizes[size],
         className
@@ -125,7 +125,7 @@ export const StatusDot: React.FC<StatusDotProps> = ({ status, label }) => {
 
   return (
     <div className="flex items-center gap-2">
-      <div className={clsx('w-2 h-2 rounded-full animate-pulse-soft', statusColors[status])} />
+      <div className={clsx('w-2 h-2 rounded-full', statusColors[status])} />
       {label && <span className="text-xs text-text-secondary">{label}</span>}
     </div>
   )
@@ -138,9 +138,9 @@ interface SectionTitleProps {
 }
 
 export const SectionTitle: React.FC<SectionTitleProps> = ({ children, subtitle, action }) => (
-  <div className="flex items-start justify-between mb-6">
+  <div className="flex items-start justify-between mb-4">
     <div>
-      <h3 className="text-xl font-bold text-text-primary">{children}</h3>
+      <h3 className="text-base font-semibold text-text-primary">{children}</h3>
       {subtitle && <p className="text-sm text-text-secondary mt-1">{subtitle}</p>}
     </div>
     {action}
@@ -154,12 +154,12 @@ interface LoadingSpinnerProps {
 export const LoadingSpinner: React.FC<LoadingSpinnerProps> = ({ size = 'md' }) => {
   const sizeClasses = {
     sm: 'w-4 h-4',
-    md: 'w-8 h-8',
-    lg: 'w-12 h-12',
+    md: 'w-6 h-6',
+    lg: 'w-8 h-8',
   }
 
   return (
-    <div className={clsx('border-4 border-bg-tertiary border-t-accent-cyan rounded-full animate-spin', sizeClasses[size])} />
+    <div className={clsx('border-2 border-bg-tertiary border-t-accent-cyan rounded-full animate-spin', sizeClasses[size])} />
   )
 }
 
@@ -178,7 +178,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
 }) => (
   <div className="text-center py-12">
     {icon && <div className="mb-4 flex justify-center text-text-tertiary">{icon}</div>}
-    <h3 className="text-lg font-semibold text-text-primary mb-2">{title}</h3>
+    <h3 className="text-base font-medium text-text-primary mb-1">{title}</h3>
     {description && <p className="text-sm text-text-secondary mb-6">{description}</p>}
     {action}
   </div>
@@ -191,14 +191,14 @@ interface TableProps {
 }
 
 export const Table: React.FC<TableProps> = ({ headers, children, className }) => (
-  <div className={clsx('overflow-x-auto rounded-lg border border-bg-tertiary', className)}>
+  <div className={clsx('overflow-x-auto rounded-md border border-bg-tertiary', className)}>
     <table className="w-full">
       <thead>
         <tr className="bg-bg-secondary border-b border-bg-tertiary">
           {headers.map((header, index) => (
             <th
               key={index}
-              className="px-4 py-3 text-left text-xs uppercase tracking-wider text-text-secondary font-semibold"
+              className="px-4 py-2.5 text-left text-[11px] uppercase tracking-wide text-text-tertiary font-medium"
             >
               {header}
             </th>
@@ -234,7 +234,7 @@ interface TableCellProps {
 }
 
 export const TableCell: React.FC<TableCellProps> = ({ children, className }) => (
-  <td className={clsx('px-4 py-3 text-sm text-text-primary', className)}>
+  <td className={clsx('px-4 py-2.5 text-sm text-text-primary tabular-nums', className)}>
     {children}
   </td>
 )

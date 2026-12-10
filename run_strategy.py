@@ -11,7 +11,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from core.broker import OpenAlgoBroker, TestTradingBroker
+from core.angel_client import AngelOneClient
+from core.broker import AngelOneBroker, TestTradingBroker
 from core.engine import BaseStrategyEngine
 from core.indicators import add_indicators
 from core.models import RiskConfig, StrategyConfig
@@ -123,7 +124,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Unified strategy runner")
     parser.add_argument(
         "--script", type=str, nargs="+", default=["NIFTY"],
-        help="Underlying script: NIFTY | BANKNIFTY | SENSEX (auto-discovers lot/strike/expiry from OpenAlgo)",
+        help="Underlying script: NIFTY | BANKNIFTY | SENSEX (auto-discovers lot/strike/expiry from Angel One)",
     )
     parser.add_argument(
         "--strategy", type=str, default="hd",
@@ -370,19 +371,13 @@ def _apply_ema21_expiry_policy(cfg: StrategyConfig, script: str) -> None:
         cfg.weekly_expiry_weekday = _env_int(f"{script}_EXPIRY_WEEKDAY", 3)
 
 
-def _build_broker(cfg: StrategyConfig, dry_run: bool) -> OpenAlgoBroker:
-    api_key = os.getenv("OPENALGO_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENALGO_API_KEY not set (check .env)")
-    host = os.getenv("OPENALGO_HOST") or os.getenv("OPENALGO_URL") or "http://127.0.0.1:5002"
-    ws_url = os.getenv("OPENALGO_WS_URL") or (
-        f"ws://{os.getenv('WEBSOCKET_HOST', '127.0.0.1')}:"
-        f"{os.getenv('WEBSOCKET_PORT', '8765')}"
-    )
+def _build_broker(cfg: StrategyConfig, dry_run: bool) -> AngelOneBroker:
+    try:
+        client = AngelOneClient.from_env()
+    except RuntimeError as exc:
+        raise SystemExit(f"{exc} (check .env)") from exc
     broker_args = {
-        "api_key": api_key,
-        "host": host,
-        "ws_url": ws_url,
+        "client": client,
         "strategy_tag": os.getenv("STRATEGY_NAME", "Strategy"),
         "product": os.getenv("PRODUCT", "MIS"),
         "exchange_options": cfg.exchange_options,
@@ -393,19 +388,11 @@ def _build_broker(cfg: StrategyConfig, dry_run: bool) -> OpenAlgoBroker:
             instrument_id=os.getenv("INSTRUMENT_ID", "default"),
             instrument_name=os.getenv("INSTRUMENT_NAME", cfg.option_index_symbol),
         )
-    return OpenAlgoBroker(
-        api_key=api_key,
-        host=host,
-        ws_url=ws_url,
-        strategy_tag=os.getenv("STRATEGY_NAME", "Strategy"),
-        product=os.getenv("PRODUCT", "MIS"),
-        exchange_options=cfg.exchange_options,
-        dry_run=dry_run,
-    )
+    return AngelOneBroker(**broker_args, dry_run=dry_run)
 
 
 def _apply_discovered_script_profile(cfg: StrategyConfig, script: str) -> dict[str, object]:
-    """Discover and apply script-specific instrument metadata via OpenAlgo."""
+    """Discover and apply script-specific instrument metadata from the Angel One instrument master."""
     probe_broker = _build_broker(cfg, dry_run=True)
     profile = probe_broker.discover_index_profile(script)
     cfg.spot_symbol = str(profile["spot_symbol"])
@@ -452,10 +439,10 @@ def _run_live(cfg: StrategyConfig, risk: RiskConfig, signal_provider: SignalProv
     engine.verbose = verbose
     execution_mode = os.getenv("INSTRUMENT_EXECUTION_MODE", "LIVE").strip().upper()
     routing_message = (
-        "TEST mode: orders are virtual; OpenAlgo is used for market data only"
+        "TEST mode: orders are virtual; Angel One is used for market data only"
         if execution_mode == "TEST"
         else "PAPER mode: orders are simulated" if dry_run
-        else "LIVE mode: orders will be sent to OpenAlgo"
+        else "LIVE mode: orders will be sent to Angel One"
     )
     print(f"[ORDER ROUTING] {routing_message}")
     runner = LiveFeedRunner(engine, broker, cfg)
@@ -483,7 +470,7 @@ def _run_multi_live(
         engine.persist_alerts = True
         engine.diagnose = diagnose
         engine.verbose = verbose
-        print("[ORDER ROUTING] " + ("PAPER mode: orders are simulated" if dry_run else "LIVE mode: orders will be sent to OpenAlgo"))
+        print("[ORDER ROUTING] " + ("PAPER mode: orders are simulated" if dry_run else "LIVE mode: orders will be sent to Angel One"))
         engines.append((name, engine))
     runner = MultiEngineLiveFeedRunner(engines, broker, cfg)
     try:
@@ -557,7 +544,7 @@ def _run_multi_script_live(
         runners.append((script, LiveFeedRunner(engine, broker, cfg)))
         logger.info("Created engine for script=%s strategy=%s", script, strategy_name)
     
-    print("[ORDER ROUTING] " + ("PAPER mode: orders are simulated" if dry_run else "LIVE mode: orders will be sent to OpenAlgo"))
+    print("[ORDER ROUTING] " + ("PAPER mode: orders are simulated" if dry_run else "LIVE mode: orders will be sent to Angel One"))
     
     threads = [
         threading.Thread(

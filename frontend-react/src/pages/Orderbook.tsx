@@ -134,7 +134,7 @@ const Orderbook: React.FC = () => {
     <div className="space-y-8">
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <SectionTitle subtitle="Watch every trigger, fill, cancellation, and rejection from OpenAlgo in one place.">
+        <SectionTitle subtitle="Watch every trigger, fill, cancellation, and rejection from Angel One in one place.">
           Order Book
         </SectionTitle>
         <p className="flex items-center gap-1.5 pt-1 text-xs text-text-tertiary whitespace-nowrap">
@@ -304,7 +304,7 @@ const Orderbook: React.FC = () => {
               <ExecutionModeBadge mode="LIVE" />
             </div>
             <p className="text-sm text-text-secondary">
-              Fetched live from OpenAlgo — reflects your actual broker orderbook.
+              Fetched live from Angel One — reflects your actual broker orderbook.
             </p>
           </div>
           {liveOrders.length > 0 && (

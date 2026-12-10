@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """
-Export real OpenAlgo account data for React dashboard.
-Run this as a daemon or cron job to continuously update dashboard_data.json and wallet_data.json
+Export Angel One account data for the React dashboard.
+
+Runs as a daemon that keeps logs/dashboard_data.json current from Angel One's
+REST API, applies live price ticks to open positions, and refreshes the
+snapshot when an order changes state.
 """
 
-import logging
 import json
+import logging
 import os
 import sys
 import threading
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Optional
 
 import websocket
 
@@ -21,21 +26,39 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent / ".env")
 
+from core.angel_client import (
+    EXCHANGE_TYPES,
+    MARKET_FEED_URL,
+    ORDER_UPDATE_URL,
+    AngelError,
+    AngelOneClient,
+    parse_feed_tick,
+)
 from core.dashboard_data import DashboardDataProvider
 
+(Path(__file__).parent / "logs").mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler(Path(__file__).parent / 'logs' / 'dashboard_export.log'),
+        RotatingFileHandler(
+            Path(__file__).parent / 'logs' / 'dashboard_export.log',
+            maxBytes=10 * 1024 * 1024,
+            backupCount=3,
+        ),
         logging.StreamHandler(),
     ],
 )
 logger = logging.getLogger("dashboard_export")
 SNAPSHOT_PATH = Path(__file__).parent / "logs" / "dashboard_data.json"
+HEARTBEAT_SECONDS = 10
+CREDENTIAL_RETRY_SECONDS = 60
+ORDER_REFRESH_MIN_SECONDS = 2
+SETTLED_ORDER_STATUSES = {"complete", "cancelled", "canceled", "rejected"}
 
 
-def _active_position_subscriptions() -> dict[tuple[str, str], None]:
+def _active_position_subscriptions() -> dict[tuple[str, str], str]:
+    """Map (symbol, exchange) to the feed token of each open position."""
     try:
         data = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -47,6 +70,7 @@ def _active_position_subscriptions() -> dict[tuple[str, str], None]:
             continue
         symbol = str(position.get("symbol") or "").strip()
         exchange = str(position.get("exchange") or "").strip().upper()
+        token = str(position.get("symboltoken") or "").strip()
         quantity = 0.0
         for key in ("netqty", "net_qty", "quantity", "qty"):
             try:
@@ -55,129 +79,195 @@ def _active_position_subscriptions() -> dict[tuple[str, str], None]:
                 continue
             if quantity != 0:
                 break
-        if symbol and exchange and quantity != 0:
-            subscriptions[(symbol, exchange)] = None
+        if symbol and exchange and token and quantity != 0:
+            subscriptions[(symbol, exchange)] = token
     return subscriptions
 
 
-def _websocket_tick_worker(
+def _header_list(headers: dict[str, str]) -> list[str]:
+    return [f"{name}: {value}" for name, value in headers.items()]
+
+
+def _feed_request(action: int, tokens: set[tuple[int, str]]) -> str:
+    by_exchange: dict[int, list[str]] = {}
+    for exchange_type, token in sorted(tokens):
+        by_exchange.setdefault(exchange_type, []).append(token)
+    return json.dumps({
+        "correlationID": "dashboard",
+        "action": action,
+        "params": {
+            "mode": 1,
+            "tokenList": [
+                {"exchangeType": exchange_type, "tokens": exchange_tokens}
+                for exchange_type, exchange_tokens in by_exchange.items()
+            ],
+        },
+    })
+
+
+def _log_feed_failure(name: str, exc: Exception) -> None:
+    if isinstance(exc, AngelError):
+        logger.error("%s unavailable: %s", name, exc)
+    else:
+        logger.exception("%s disconnected; reconnecting", name)
+
+
+def _market_feed_worker(
     provider: DashboardDataProvider,
-    ws_url: str,
-    api_key: str,
+    client: AngelOneClient,
     stop_event: threading.Event,
 ) -> None:
+    """Stream last-traded prices for open positions into the snapshot."""
     while not stop_event.is_set():
         connection = None
         try:
-            connection = websocket.create_connection(ws_url, timeout=5)
-            connection.send(json.dumps({"action": "authenticate", "apikey": api_key}))
-            auth_response = json.loads(connection.recv())
-            if auth_response.get("type") != "auth" or auth_response.get("status") != "success":
-                raise RuntimeError("OpenAlgo websocket authentication failed")
-            connection.send(json.dumps({"action": "subscribe_orders"}))
-            logger.info("Connected to OpenAlgo websocket for active-position ticks")
+            connection = websocket.create_connection(
+                MARKET_FEED_URL, header=_header_list(client.feed_credentials()), timeout=10
+            )
             connection.settimeout(1)
-            subscribed: set[tuple[str, str]] = set()
+            logger.info("Connected to Angel One market feed for active-position ticks")
+            subscribed: dict[tuple[int, str], tuple[str, str]] = {}
             next_reconcile = 0.0
-            last_order_refresh = 0.0
+            next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
 
             while not stop_event.is_set():
                 now = time.monotonic()
                 if now >= next_reconcile:
-                    wanted = set(_active_position_subscriptions())
-                    added = wanted - subscribed
-                    removed = subscribed - wanted
+                    wanted = {}
+                    for (symbol, exchange), token in _active_position_subscriptions().items():
+                        exchange_type = EXCHANGE_TYPES.get(exchange)
+                        if exchange_type:
+                            wanted[(exchange_type, token)] = (symbol, exchange)
+                    added = set(wanted) - set(subscribed)
+                    removed = set(subscribed) - set(wanted)
                     if added:
-                        connection.send(json.dumps({
-                            "action": "subscribe",
-                            "mode": "LTP",
-                            "symbols": [{"symbol": symbol, "exchange": exchange} for symbol, exchange in added],
-                        }))
+                        connection.send(_feed_request(1, added))
                     if removed:
-                        connection.send(json.dumps({
-                            "action": "unsubscribe",
-                            "mode": "LTP",
-                            "symbols": [{"symbol": symbol, "exchange": exchange} for symbol, exchange in removed],
-                        }))
+                        connection.send(_feed_request(0, removed))
                     subscribed = wanted
                     next_reconcile = now + 5
 
+                if now >= next_heartbeat:
+                    connection.send("ping")
+                    next_heartbeat = now + HEARTBEAT_SECONDS
+
                 try:
-                    message = json.loads(connection.recv())
+                    message = connection.recv()
                 except websocket.WebSocketTimeoutException:
                     continue
-                if message.get("type") == "order_update":
-                    try:
-                        filled_quantity = float(message.get("filled_quantity") or 0)
-                    except (TypeError, ValueError):
-                        filled_quantity = 0
-                    if filled_quantity > 0 and now - last_order_refresh >= 2:
-                        try:
-                            provider.write_dashboard_json()
-                            last_order_refresh = now
-                            next_reconcile = 0
-                        except Exception:
-                            logger.exception("Could not refresh dashboard after an order fill")
+                if not isinstance(message, (bytes, bytearray)):
                     continue
-                if message.get("type") != "market_data":
+                tick = parse_feed_tick(bytes(message))
+                if tick is None:
                     continue
-                tick = message.get("data") or {}
-                try:
-                    ltp = float(tick["ltp"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                provider.write_position_tick(
-                    str(message.get("symbol") or ""),
-                    ltp,
-                    exchange=str(message.get("exchange") or ""),
-                )
-        except Exception:
+                exchange_type, token, price = tick
+                target = subscribed.get((exchange_type, token))
+                if target is not None and price > 0:
+                    provider.write_position_tick(target[0], price, exchange=target[1])
+        except Exception as exc:
             if not stop_event.is_set():
-                logger.exception("OpenAlgo websocket disconnected; reconnecting")
+                _log_feed_failure("Angel One market feed", exc)
         finally:
             if connection is not None:
                 connection.close()
         stop_event.wait(5)
 
 
-def main(mode: str = "analyzer", interval: int = 120):
+def _order_update_worker(
+    provider: DashboardDataProvider,
+    client: AngelOneClient,
+    stop_event: threading.Event,
+) -> None:
+    """Refresh the snapshot whenever Angel One reports an order change."""
+    while not stop_event.is_set():
+        connection = None
+        try:
+            connection = websocket.create_connection(
+                ORDER_UPDATE_URL, header=_header_list(client.feed_credentials()), timeout=10
+            )
+            connection.settimeout(1)
+            logger.info("Connected to Angel One order-update feed")
+            last_refresh = 0.0
+            next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
+
+            while not stop_event.is_set():
+                now = time.monotonic()
+                if now >= next_heartbeat:
+                    connection.send("ping")
+                    next_heartbeat = now + HEARTBEAT_SECONDS
+                try:
+                    message = connection.recv()
+                except websocket.WebSocketTimeoutException:
+                    continue
+                try:
+                    payload = json.loads(message)
+                except (TypeError, ValueError):
+                    continue
+                order = payload.get("orderData") if isinstance(payload, dict) else None
+                if not isinstance(order, dict):
+                    continue
+                fields = {str(key).lower(): value for key, value in order.items()}
+                status = str(fields.get("orderstatus") or fields.get("status") or "").lower()
+                try:
+                    filled = float(fields.get("filledshares") or 0)
+                except (TypeError, ValueError):
+                    filled = 0.0
+                if (status in SETTLED_ORDER_STATUSES or filled > 0) and now - last_refresh >= ORDER_REFRESH_MIN_SECONDS:
+                    try:
+                        provider.write_dashboard_json()
+                        last_refresh = now
+                    except Exception:
+                        logger.exception("Could not refresh dashboard after an order update")
+        except Exception as exc:
+            if not stop_event.is_set():
+                _log_feed_failure("Angel One order feed", exc)
+        finally:
+            if connection is not None:
+                connection.close()
+        stop_event.wait(5)
+
+
+def _create_provider(stop_event: threading.Event) -> Optional[DashboardDataProvider]:
+    """Wait for valid Angel One credentials instead of crashing the container."""
+    while not stop_event.is_set():
+        try:
+            return DashboardDataProvider.from_env()
+        except RuntimeError as exc:
+            logger.error("%s Retrying in %ss.", exc, CREDENTIAL_RETRY_SECONDS)
+            stop_event.wait(CREDENTIAL_RETRY_SECONDS)
+            load_dotenv(Path(__file__).parent / ".env", override=True)
+    return None
+
+
+def main(interval: int = 120):
     """
     Continuously export dashboard data.
-    
+
     Args:
-        mode: Retained for compatibility; account data always comes from configured OpenAlgo.
         interval: Snapshot interval in seconds while no position is active
     """
     active_interval = max(5, int(os.getenv("ACTIVE_EXPORT_INTERVAL", "30")))
-    ws_url = os.getenv("OPENALGO_WS_URL", "").strip()
-    api_key = os.getenv("OPENALGO_API_KEY", "").strip()
     logger.info(
         "Starting dashboard export daemon - flat_interval=%ss active_interval=%ss",
         interval,
         active_interval,
     )
-    
-    dashboard_provider = DashboardDataProvider(
-        api_key=os.getenv("OPENALGO_API_KEY", ""),
-        host=os.getenv("OPENALGO_HOST", "http://127.0.0.1:5002"),
-    )
 
     stop_event = threading.Event()
-    if ws_url and api_key:
+    provider = _create_provider(stop_event)
+    if provider is None:
+        return
+    for worker in (_market_feed_worker, _order_update_worker):
         threading.Thread(
-            target=_websocket_tick_worker,
-            args=(dashboard_provider, ws_url, api_key, stop_event),
-            daemon=True,
+            target=worker, args=(provider, provider.client, stop_event), daemon=True
         ).start()
-    else:
-        logger.warning("OpenAlgo websocket URL or API key is missing; live tick updates are disabled")
 
     try:
         while True:
             try:
-                dashboard_provider.write_dashboard_json()
+                provider.write_dashboard_json()
             except Exception:
-                logger.exception("Could not export OpenAlgo dashboard data")
+                logger.exception("Could not export Angel One dashboard data")
             active = bool(_active_position_subscriptions())
             time.sleep(active_interval if active else interval)
     except KeyboardInterrupt:
@@ -188,8 +278,6 @@ def main(mode: str = "analyzer", interval: int = 120):
         sys.exit(1)
 
 
-if __name__ == "__main__":
-    mode = sys.argv[1] if len(sys.argv) > 1 else os.getenv("STRATEGY_MODE", "analyzer")
-    interval = int(sys.argv[2]) if len(sys.argv) > 2 else int(os.getenv("EXPORT_INTERVAL", "120"))
-    
-    main(mode, interval)
+if __name__ == "__main__":  # pragma: no cover
+    interval = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.getenv("EXPORT_INTERVAL", "120"))
+    main(interval)

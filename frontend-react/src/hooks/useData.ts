@@ -1,6 +1,7 @@
 import { useEffect, useCallback, useRef, useState } from 'react'
 import { fetchAndParseCSV, getTodayDateString, watchFile } from '@/utils/files'
 import { parseCSV } from '@/utils/format'
+import { isSnapshotFromToday } from '@/utils/snapshot-freshness'
 import { StrategyAlert, Trade, EquityCurvePoint, TestTradingActivity } from '@/types'
 
 /**
@@ -273,7 +274,7 @@ export const useCurrentTime = () => {
 }
 
 /**
- * Hook to fetch real OpenAlgo account data
+ * Hook to fetch real Angel One account data
  */
 export const useRealAccountData = (
   shouldFetch = true,
@@ -293,6 +294,21 @@ export const useRealAccountData = (
   const hasSuccessfulFetch = useRef(false)
 
   const applySnapshot = useCallback((accountData: any) => {
+    const snapshotTime: string | undefined = accountData?.timestamp
+    if (!isSnapshotFromToday(snapshotTime)) {
+      // Yesterday's balance, positions and orders must not look like today's.
+      const snapshotDate = snapshotTime ? new Date(snapshotTime) : null
+      hasSuccessfulFetch.current = false
+      setData(null)
+      setLastUpdated(snapshotDate && !Number.isNaN(snapshotDate.getTime()) ? snapshotDate.toISOString() : null)
+      setError(
+        snapshotDate && !Number.isNaN(snapshotDate.getTime())
+          ? `Account data is from ${snapshotDate.toLocaleDateString('en-IN')}, not today. Waiting for a fresh Angel One snapshot.`
+          : 'Account data has no valid timestamp. Waiting for a fresh Angel One snapshot.',
+      )
+      setIsLoading(false)
+      return
+    }
     const orderPayload = accountData.orders
     const orders = Array.isArray(orderPayload)
       ? orderPayload
@@ -307,7 +323,7 @@ export const useRealAccountData = (
       engine_status: accountData.engine_status,
     })
     hasSuccessfulFetch.current = true
-    setLastUpdated(new Date().toISOString())
+    setLastUpdated(new Date(snapshotTime as string).toISOString())
     setError(null)
     setIsLoading(false)
   }, [])
@@ -321,11 +337,11 @@ export const useRealAccountData = (
         applySnapshot(await response.json())
       } else {
         if (!hasSuccessfulFetch.current) setData(null)
-        setError(`OpenAlgo dashboard data request failed (${response.status}).`)
+        setError(`Dashboard data request failed (${response.status}).`)
       }
     } catch (err) {
       if (!hasSuccessfulFetch.current) setData(null)
-      setError(err instanceof Error ? err.message : 'Could not load OpenAlgo dashboard data.')
+      setError(err instanceof Error ? err.message : 'Could not load dashboard data.')
     } finally {
       setIsLoading(false)
     }

@@ -23,12 +23,12 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
   const currentTime = useCurrentTime()
 
   const navItems: NavItem[] = [
-    { path: '/', label: 'Dashboard', icon: <LayoutDashboard size={20} /> },
-    { path: '/positions', label: 'Positions', icon: <Wallet size={20} /> },
-    { path: '/orderbook', label: 'Orderbook', icon: <BookOpen size={20} /> },
-    { path: '/analytics', label: 'Analytics', icon: <BarChart3 size={20} /> },
-    { path: '/instruments', label: 'Instruments', icon: <Package size={20} /> },
-    { path: '/logs', label: 'Logs', icon: <Terminal size={20} /> },
+    { path: '/', label: 'Dashboard', icon: <LayoutDashboard size={16} /> },
+    { path: '/positions', label: 'Positions', icon: <Wallet size={16} /> },
+    { path: '/orderbook', label: 'Orderbook', icon: <BookOpen size={16} /> },
+    { path: '/analytics', label: 'Analytics', icon: <BarChart3 size={16} /> },
+    { path: '/instruments', label: 'Instruments', icon: <Package size={16} /> },
+    { path: '/logs', label: 'Logs', icon: <Terminal size={16} /> },
   ]
 
   const activeNavItem = navItems.find((item) => item.path === location.pathname)
@@ -38,16 +38,16 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
       {/* Sidebar */}
       <aside
         className={clsx(
-          'bg-gradient-to-b from-bg-secondary to-bg-primary border-r border-bg-tertiary/50',
+          'bg-bg-secondary border-r border-bg-tertiary shrink-0',
           'transition-all duration-300 ease-in-out',
-          sidebarOpen ? 'w-64' : 'w-20'
+          sidebarOpen ? 'w-56' : 'w-16'
         )}
       >
         <div className="flex flex-col h-full">
           {/* Logo Area */}
           <div
             className={clsx(
-              'flex items-center justify-between px-4 py-6 border-b border-bg-tertiary/50',
+              'flex items-center justify-between px-4 h-16 border-b border-bg-tertiary',
               'transition-all duration-300',
               'light:shadow-light-card'
             )}
@@ -58,13 +58,13 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                 !sidebarOpen && 'justify-center w-full'
               )}
             >
-              <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-accent-cyan to-accent-blue flex items-center justify-center shadow-glow">
-                <TrendingUp size={24} className="text-bg-primary font-bold" />
+              <div className="w-8 h-8 rounded bg-text-primary flex items-center justify-center">
+                <TrendingUp size={16} className="text-bg-primary" />
               </div>
               {sidebarOpen && (
                 <div className="flex flex-col">
-                  <h1 className="text-sm font-bold text-text-primary">Trading</h1>
-                  <p className="text-xs text-text-tertiary">Dashboard</p>
+                  <h1 className="text-sm font-semibold text-text-primary">Trading Dashboard</h1>
+                  <p className="text-xs text-text-tertiary">Buying setups</p>
                 </div>
               )}
             </div>
@@ -81,7 +81,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
           </div>
 
           {/* Navigation */}
-          <nav className="flex-1 px-3 py-6 space-y-2 overflow-y-auto">
+          <nav className="flex-1 px-2 py-4 space-y-0.5 overflow-y-auto">
             {navItems.map((item) => {
               const isActive = location.pathname === item.path
               return (
@@ -90,11 +90,11 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                   to={item.path}
                   onClick={() => setCurrentPage(item.path)}
                   className={clsx(
-                    'flex items-center gap-3 px-3 py-3 rounded-lg transition-all duration-200',
+                    'flex items-center gap-3 px-3 py-2 rounded transition-colors border-l-2',
                     'group relative',
                     isActive
-                      ? 'bg-accent-cyan/10 text-accent-cyan border border-accent-cyan/30 light:bg-blue-50 light:text-blue-600 light:border-blue-200'
-                      : 'text-text-secondary hover:text-text-primary hover:bg-bg-tertiary/50 light:hover:bg-slate-100'
+                      ? 'bg-bg-tertiary/60 text-text-primary border-accent-cyan'
+                      : 'text-text-secondary border-transparent hover:text-text-primary hover:bg-bg-tertiary/40'
                   )}
                   title={!sidebarOpen ? item.label : undefined}
                 >
@@ -127,7 +127,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
           </nav>
 
           {/* Footer */}
-          <div className="px-3 py-4 border-t border-bg-tertiary/50 light:shadow-light-card">
+          <div className="px-3 py-3 border-t border-bg-tertiary">
             <div className={clsx('space-y-2', !sidebarOpen && 'text-center')}>
               {sidebarOpen && (
                 <>
@@ -171,13 +171,13 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
       {/* Main Content */}
       <div className="flex-1 flex flex-col overflow-hidden">
         {/* Header */}
-        <header className="bg-gradient-to-r from-bg-secondary via-bg-tertiary to-bg-secondary border-b border-bg-tertiary/50 light:bg-white light:from-white light:via-slate-50 light:to-white light:shadow-light-card">
-          <div className="px-8 py-4 flex items-center justify-between">
+        <header className="bg-bg-primary border-b border-bg-tertiary">
+          <div className="px-8 h-16 flex items-center justify-between">
             <div>
-              <h2 className="text-2xl font-bold text-text-primary">
+              <h2 className="text-base font-semibold text-text-primary">
                 {activeNavItem?.label || 'Dashboard'}
               </h2>
-              <p className="text-xs text-text-tertiary mt-1 light:text-slate-600">
+              <p className="text-xs text-text-tertiary mt-0.5">
                 {activeNavItem?.label === 'Dashboard' &&
                   'Real-time control room for your trading account'}
                 {activeNavItem?.label === 'Positions' &&
@@ -194,8 +194,8 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
             {/* Header Actions */}
             <div className="flex items-center gap-4">
               <div className="text-right">
-                <p className="text-xs text-text-tertiary light:text-slate-600">Last Updated</p>
-                <p className="text-sm font-mono text-accent-cyan light:text-blue-600">
+                <p className="text-xs text-text-tertiary light:text-slate-600">Local time</p>
+                <p className="text-sm font-mono tabular-nums text-text-primary">
                   {currentTime.toLocaleTimeString('en-IN', {
                     hour: '2-digit',
                     minute: '2-digit',
@@ -209,7 +209,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
         </header>
 
         {/* Page Content */}
-        <main className="flex-1 overflow-auto light:bg-white">
+        <main className="flex-1 overflow-auto bg-bg-primary">
           <div className="p-8">{children}</div>
         </main>
       </div>

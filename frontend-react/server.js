@@ -47,8 +47,12 @@ app.get('/dashboard-stream', (req, res) => {
 
   const dashboardFile = path.join(LOGS_DIR, 'dashboard_data.json')
   if (fs.existsSync(dashboardFile)) {
-    const snapshot = JSON.stringify(JSON.parse(fs.readFileSync(dashboardFile, 'utf8')))
-    res.write(`data: ${snapshot}\n\n`)
+    try {
+      const snapshot = JSON.stringify(JSON.parse(fs.readFileSync(dashboardFile, 'utf8')))
+      res.write(`data: ${snapshot}\n\n`)
+    } catch (error) {
+      console.warn('Dashboard snapshot unavailable while opening stream:', error)
+    }
   }
 
   const heartbeat = setInterval(() => res.write(': heartbeat\n\n'), 30000)
