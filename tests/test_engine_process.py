@@ -126,7 +126,7 @@ class ProtectiveStopFilledBroker(ReconciledBroker):
         return False
 
     def get_order_status(self, order_id):
-        return {"order_status": "complete"}
+        return {"order_status": "complete", "average_price": 90.0}
 
 
 class EMA21StubSignalProvider(StubSignalProvider):
@@ -1263,7 +1263,7 @@ def test_strategy_daemon_exports_test_mode_identity():
     assert environment["INSTRUMENT_NAME"] == "NIFTY Test"
 
 
-def test_strategy_daemon_keeps_daily_loss_state_per_instrument():
+def test_strategy_daemon_shares_daily_loss_state_by_strategy_and_mode():
     live_nifty = strategy_daemon._strategy_environment({
         "id": 10,
         "strategy": "21EMA",
@@ -1283,12 +1283,181 @@ def test_strategy_daemon_keeps_daily_loss_state_per_instrument():
         "executionMode": "TEST",
     })
 
-    paths = {
-        live_nifty["DAILY_LOSS_STATE_FILE"],
-        live_banknifty["DAILY_LOSS_STATE_FILE"],
-        test_nifty["DAILY_LOSS_STATE_FILE"],
+    assert live_nifty["DAILY_LOSS_STATE_FILE"] == live_banknifty["DAILY_LOSS_STATE_FILE"]
+    assert live_nifty["DAILY_LOSS_STATE_FILE"] != test_nifty["DAILY_LOSS_STATE_FILE"]
+
+
+def test_strategy_daily_cap_uses_lowest_active_limit_per_mode():
+    instruments = {
+        10: {"id": 10, "strategy": "21EMA", "executionMode": "LIVE", "maxLosingTradesPerDay": 2},
+        11: {"id": 11, "strategy": "EMA21", "executionMode": "LIVE", "maxLosingTradesPerDay": 4},
+        12: {"id": 12, "strategy": "EMA21", "executionMode": "TEST", "maxLosingTradesPerDay": 3},
     }
-    assert len(paths) == 3
+    resolved = strategy_daemon._apply_shared_loss_limits(instruments)
+    assert strategy_daemon._strategy_environment(resolved[10])["MAX_LOSING_TRADES_PER_DAY"] == "2"
+    assert strategy_daemon._strategy_environment(resolved[11])["MAX_LOSING_TRADES_PER_DAY"] == "2"
+    assert strategy_daemon._strategy_environment(resolved[12])["MAX_LOSING_TRADES_PER_DAY"] == "3"
+
+
+def test_shared_loss_counter_isolates_partial_pnl_for_same_symbol(monkeypatch, tmp_path):
+    monkeypatch.setenv("DAILY_LOSS_STATE_FILE", str(tmp_path / "shared.json"))
+    day = datetime(2026, 8, 8).date()
+    first = _make_engine()
+    second = _make_engine()
+    _attach_position(first, "CE")
+    _attach_position(second, "CE")
+
+    monkeypatch.setenv("INSTRUMENT_ID", "10")
+    first._record_trade_exit_pnl(first.state.ce.position, day, -20.0, False)
+    monkeypatch.setenv("INSTRUMENT_ID", "11")
+    second._record_trade_exit_pnl(second.state.ce.position, day, 10.0, True)
+    monkeypatch.setenv("INSTRUMENT_ID", "10")
+    first._record_trade_exit_pnl(first.state.ce.position, day, 5.0, True)
+
+    assert first.state.losing_trades_today == 1
+    assert first.state.ce.position.realized_pnl == -15.0
+    assert second.state.ce.position.realized_pnl == 10.0
+
+
+def test_two_losses_across_instruments_block_next_strategy_entry(monkeypatch, tmp_path):
+    monkeypatch.setenv("DAILY_LOSS_STATE_FILE", str(tmp_path / "shared.json"))
+    day = datetime(2026, 8, 8).date()
+    first = _make_engine()
+    second = _make_engine()
+    first.cfg.max_losing_trades_per_day = 2
+    second.cfg.max_losing_trades_per_day = 2
+    _attach_position(first, "CE")
+    _attach_position(second, "PE")
+    monkeypatch.setenv("INSTRUMENT_ID", "10")
+    first._record_trade_exit_pnl(first.state.ce.position, day, -20.0, True)
+    monkeypatch.setenv("INSTRUMENT_ID", "11")
+    second._record_trade_exit_pnl(second.state.pe.position, day, -10.0, True)
+    second.state.pe.position = None
+    second.state.pe.option_symbol = "NIFTY08AUG2625000PE"
+    monkeypatch.setattr(second.broker, "get_open_orders", lambda: pytest.fail("broker called after cap"))
+
+    second.place_pending_entry("PE", second.state.pe, datetime(2026, 8, 8, 11, 0), pd.Series({}))
+
+    assert second.state.pe.pending_entry is None
+    assert second.state.losing_trades_today == 2
+    assert any("daily losing-trade cap reached (2/2)" in alert.message for alert in second.alerts)
+
+
+def test_same_broker_stop_fill_is_counted_once_after_reconciliation(monkeypatch, tmp_path):
+    monkeypatch.setenv("DAILY_LOSS_STATE_FILE", str(tmp_path / "shared.json"))
+    monkeypatch.setenv("SHARED_SL_COUNT_FILE", str(tmp_path / "sl.json"))
+    engine = _make_engine()
+    timestamp = datetime(2026, 8, 8, 11, 0)
+    _attach_position(engine, "CE")
+    engine._complete_position_exit(engine.state.ce, timestamp, 130, 90.0, "stop", True, reconciliation_id="STOP-1")
+    _attach_position(engine, "CE")
+    engine._complete_position_exit(engine.state.ce, timestamp, 130, 90.0, "stop", True, reconciliation_id="STOP-1")
+
+    assert engine.state.ce.position is None
+    assert engine.state.losing_trades_today == 1
+    assert engine.realized_pnl == -1300.0
+    assert engine.state.sl_hits_today == 1
+
+
+def test_daily_loss_cutover_preserves_legacy_counts_and_requires_review(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setattr(strategy_daemon, "LOGS_DIR", tmp_path)
+    day = datetime(2026, 8, 8).date()
+    (tmp_path / "daily_loss_state_10_20260808.json").write_text(json.dumps({
+        "trading_day": "2026-08-08", "losing_trades": 1,
+        "open_trade_pnl": {"NIFTYCE": 15.0},
+    }))
+    (tmp_path / "daily_loss_state_11_20260808.json").write_text(json.dumps({
+        "trading_day": "2026-08-08", "losing_trades": 1,
+        "open_trade_pnl": {"NIFTYCE": -5.0},
+    }))
+    instruments = [
+        {"id": 10, "strategy": "21EMA", "executionMode": "LIVE", "status": "ACTIVE"},
+        {"id": 11, "strategy": "EMA21", "executionMode": "LIVE", "status": "ARCHIVED"},
+        {"id": 12, "strategy": "EMA21", "executionMode": "TEST", "status": "ACTIVE"},
+    ]
+
+    strategy_daemon._prepare_daily_loss_states(instruments, day)
+    strategy_daemon._prepare_daily_loss_states(instruments, day)
+
+    shared = json.loads((tmp_path / "daily_loss_state_EMA21_LIVE_20260808.json").read_text())
+    assert shared["losing_trades"] == 2
+    assert shared["open_trade_pnl"] == {"10|NIFTYCE": 15.0, "11|NIFTYCE": -5.0}
+    assert "legacy-import" in shared["pending_reconciliation"]
+    assert (tmp_path / "daily_loss_state_10_20260808.json").exists()
+
+
+def test_daily_loss_reconciliation_requires_review_and_preserves_other_blocks(tmp_path):
+    import json
+    from scripts.reconcile_daily_loss import reconcile_legacy_loss_count
+
+    path = tmp_path / "daily_loss_state_EMA21_LIVE_20260808.json"
+    path.write_text(json.dumps({
+        "trading_day": "2026-08-08", "losing_trades": 1,
+        "open_trade_pnl": {"10|NIFTYCE": 15.0},
+        "pending_reconciliation": {"legacy-import": "review", "FILLED-SL": "missing price"},
+    }))
+
+    with pytest.raises(ValueError, match="changed"):
+        reconcile_legacy_loss_count(path, datetime(2026, 8, 8).date(), 0, 2)
+    reconcile_legacy_loss_count(path, datetime(2026, 8, 8).date(), 1, 2)
+
+    payload = json.loads(path.read_text())
+    assert payload["losing_trades"] == 2
+    assert payload["open_trade_pnl"] == {"10|NIFTYCE": 15.0}
+    assert payload["pending_reconciliation"] == {"FILLED-SL": "missing price"}
+    with pytest.raises(ValueError, match="legacy"):
+        reconcile_legacy_loss_count(path, datetime(2026, 8, 8).date(), 2, 2)
+
+
+def test_corrupt_daily_loss_state_blocks_new_entry(monkeypatch, tmp_path):
+    state_file = tmp_path / "shared_20260808.json"
+    state_file.write_text("{broken")
+    monkeypatch.setenv("DAILY_LOSS_STATE_FILE", str(tmp_path / "shared.json"))
+    engine = _make_engine()
+    engine.state.ce.option_symbol = "NIFTY08AUG2625000CE"
+
+    engine.place_pending_entry("CE", engine.state.ce, datetime(2026, 8, 8, 11, 0), pd.Series({}))
+
+    assert engine.state.ce.pending_entry is None
+    assert any("daily loss reconciliation pending" in alert.message for alert in engine.alerts)
+    assert state_file.read_text() == "{broken"
+
+
+def test_unmapped_legacy_loss_state_requires_review(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setattr(strategy_daemon, "LOGS_DIR", tmp_path)
+    day = datetime(2026, 8, 8).date()
+    (tmp_path / "daily_loss_state_99_20260808.json").write_text(json.dumps({
+        "trading_day": "2026-08-08", "losing_trades": 1, "open_trade_pnl": {},
+    }))
+    strategy_daemon._prepare_daily_loss_states([
+        {"id": 10, "strategy": "EMA21", "executionMode": "LIVE", "status": "ACTIVE"},
+    ], day)
+
+    shared = json.loads((tmp_path / "daily_loss_state_EMA21_LIVE_20260808.json").read_text())
+    assert "legacy-import" in shared["pending_reconciliation"]
+    assert "99" in shared["pending_reconciliation"]["legacy-import"]
+
+
+def test_legacy_loss_file_requires_review_across_modes(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setattr(strategy_daemon, "LOGS_DIR", tmp_path)
+    day = datetime(2026, 8, 8).date()
+    (tmp_path / "daily_loss_state_10_20260808.json").write_text(json.dumps({
+        "trading_day": "2026-08-08", "losing_trades": 1, "open_trade_pnl": {},
+    }))
+    strategy_daemon._prepare_daily_loss_states([
+        {"id": 10, "strategy": "EMA21", "executionMode": "TEST", "status": "ACTIVE"},
+        {"id": 11, "strategy": "EMA21", "executionMode": "LIVE", "status": "ACTIVE"},
+    ], day)
+
+    for mode in ("LIVE", "TEST"):
+        shared = json.loads((tmp_path / f"daily_loss_state_EMA21_{mode}_20260808.json").read_text())
+        assert "legacy-import" in shared["pending_reconciliation"]
 
 
 def test_execution_mode_change_restarts_only_the_instrument():

@@ -334,6 +334,41 @@ def test_filled_protective_stop_counts_toward_daily_cap_and_blocks_entry(
     assert any("daily losing-trade cap reached (2/2)" in alert.message for alert in engine.alerts)
 
 
+def test_stop_fill_without_average_price_blocks_new_entries_until_reconciled(monkeypatch, tmp_path):
+    state_file = tmp_path / "daily_loss_state_EMA21_LIVE.json"
+    monkeypatch.setenv("DAILY_LOSS_STATE_FILE", str(state_file))
+    monkeypatch.setattr(runner, "_now_ist_naive", lambda: datetime(2026, 9, 4, 12, 0))
+    engine = _engine_with_position()
+    engine.cfg.max_losing_trades_per_day = 2
+    engine.broker = PositionBookBroker([])
+    position = engine.state.ce.position
+    position.protective_stop_order_id = "FILLED-SL"
+    status = {"order_status": "complete", "average_price": 0}
+    monkeypatch.setattr(engine.broker, "get_order_status", lambda order_id: status)
+
+    runner._clear_positions_missing_from_broker([engine], engine.broker)
+
+    assert engine.state.ce.position is position
+    other_engine = _engine_with_position()
+    other_engine.cfg.max_losing_trades_per_day = 2
+    other_engine._sync_daily_loss_count(datetime(2026, 9, 4).date())
+    assert other_engine._loss_reconciliation_pending is True
+    other_engine.state.ce.position = None
+    other_engine.state.ce.option_symbol = "NIFTY08SEP2623950CE"
+    other_engine.place_pending_entry("CE", other_engine.state.ce, datetime(2026, 9, 4, 12, 0), pd.Series({}))
+    assert other_engine.state.ce.pending_entry is None
+    assert any("daily loss reconciliation pending" in alert.message for alert in other_engine.alerts)
+
+    status["average_price"] = 119.5
+    runner._clear_positions_missing_from_broker([engine], engine.broker)
+    assert engine.state.ce.position is None
+    saved = json.loads((tmp_path / "daily_loss_state_EMA21_LIVE_20260904.json").read_text())
+    assert saved["losing_trades"] == 1
+    assert not saved.get("pending_reconciliation")
+    other_engine._sync_daily_loss_count(datetime(2026, 9, 4).date())
+    assert other_engine._loss_reconciliation_pending is False
+
+
 def test_position_reconciliation_preserves_local_position_when_book_unavailable():
     engine = _engine_with_position()
     broker = PositionBookBroker([], available=False)

@@ -93,17 +93,57 @@ def _increment_shared_sl_count(trading_day: date) -> int:
 
 
 def _read_daily_loss_state(path: Path, trading_day: date) -> dict[str, Any]:
+    import fcntl
+
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("r", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+            payload = json.load(handle)
         if not isinstance(payload, dict) or payload.get("trading_day") != trading_day.isoformat():
-            return {"losing_trades": 0, "open_trade_pnl": {}}
+            raise ValueError("daily loss state date or format is invalid")
         open_trade_pnl = payload.get("open_trade_pnl")
+        pending = payload.get("pending_reconciliation") or {}
+        if not isinstance(open_trade_pnl, dict) or not isinstance(pending, dict):
+            raise ValueError("daily loss state fields are invalid")
+        losing_trades = int(payload.get("losing_trades", 0))
+        if losing_trades < 0:
+            raise ValueError("daily loss count is invalid")
         return {
-            "losing_trades": max(0, int(payload.get("losing_trades", 0))),
-            "open_trade_pnl": open_trade_pnl if isinstance(open_trade_pnl, dict) else {},
+            "losing_trades": losing_trades,
+            "open_trade_pnl": open_trade_pnl,
+            "pending_reconciliation": pending,
         }
+    except FileNotFoundError:
+        return {"losing_trades": 0, "open_trade_pnl": {}, "pending_reconciliation": {}}
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
-        return {"losing_trades": 0, "open_trade_pnl": {}}
+        logger.exception("could not read daily loss state at %s", path)
+        return {"losing_trades": 0, "open_trade_pnl": {}, "pending_reconciliation": {"state": "unavailable"}}
+
+
+def _daily_loss_trade_key(symbol: str) -> str:
+    return f"{os.getenv('INSTRUMENT_ID', 'default')}|{symbol}"
+
+
+def _mark_loss_reconciliation(path: Path, trading_day: date, order_id: str) -> None:
+    import fcntl
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        handle.seek(0)
+        content = handle.read()
+        if not content:
+            payload = {"trading_day": trading_day.isoformat(), "losing_trades": 0, "open_trade_pnl": {}}
+        else:
+            payload = json.loads(content)
+            if not isinstance(payload, dict) or payload.get("trading_day") != trading_day.isoformat():
+                raise ValueError("invalid daily loss state")
+        payload.setdefault("pending_reconciliation", {})[order_id] = "missing broker fill price"
+        handle.seek(0)
+        handle.truncate()
+        json.dump(payload, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _read_open_trade_pnl(path: Path, trading_day: date, symbol: str) -> float:
@@ -120,7 +160,8 @@ def _record_daily_trade_exit(
     symbol: str,
     pnl_delta: float,
     is_final_exit: bool,
-) -> tuple[int, float]:
+    reconciliation_id: Optional[str] = None,
+) -> tuple[int, float, bool]:
     """Persist partial P&L and count a losing trade only after its final exit."""
     import fcntl
 
@@ -128,17 +169,22 @@ def _record_daily_trade_exit(
     with path.open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         handle.seek(0)
-        try:
-            payload = json.load(handle)
-        except (json.JSONDecodeError, ValueError):
-            payload = {}
-        if not isinstance(payload, dict) or payload.get("trading_day") != trading_day.isoformat():
+        content = handle.read()
+        if not content:
             payload = {"trading_day": trading_day.isoformat(), "losing_trades": 0, "open_trade_pnl": {}}
+        else:
+            payload = json.loads(content)
+            if not isinstance(payload, dict) or payload.get("trading_day") != trading_day.isoformat():
+                raise ValueError("invalid daily loss state")
 
         open_trade_pnl = payload.setdefault("open_trade_pnl", {})
         if not isinstance(open_trade_pnl, dict):
-            open_trade_pnl = {}
-            payload["open_trade_pnl"] = open_trade_pnl
+            raise ValueError("invalid open trade P&L state")
+        recorded_stops = payload.setdefault("recorded_stop_fills", {})
+        if not isinstance(recorded_stops, dict):
+            raise ValueError("invalid recorded stop fill state")
+        if reconciliation_id and reconciliation_id in recorded_stops:
+            return int(payload.get("losing_trades", 0)), float(recorded_stops[reconciliation_id]), False
         total_trade_pnl = float(open_trade_pnl.get(symbol, 0.0)) + pnl_delta
         losing_trades = max(0, int(payload.get("losing_trades", 0)))
         if is_final_exit:
@@ -148,6 +194,10 @@ def _record_daily_trade_exit(
         else:
             open_trade_pnl[symbol] = total_trade_pnl
         payload["losing_trades"] = losing_trades
+        if reconciliation_id:
+            payload.setdefault("pending_reconciliation", {}).pop(reconciliation_id, None)
+            if is_final_exit:
+                recorded_stops[reconciliation_id] = total_trade_pnl
 
         handle.seek(0)
         handle.truncate()
@@ -155,7 +205,7 @@ def _record_daily_trade_exit(
         handle.flush()
         os.fsync(handle.fileno())
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    return losing_trades, total_trade_pnl
+    return losing_trades, total_trade_pnl, True
 
 
 def get_atm_strike(spot_price: float, strike_step: int) -> int:
@@ -406,6 +456,7 @@ class BaseStrategyEngine:
         if self.broker.is_replay:
             return
         state = _read_daily_loss_state(self._daily_loss_state_path(trading_day), trading_day)
+        self._loss_reconciliation_pending = bool(state["pending_reconciliation"])
         self.state.losing_trades_today = max(
             self.state.losing_trades_today,
             state["losing_trades"],
@@ -417,23 +468,26 @@ class BaseStrategyEngine:
         trading_day: date,
         pnl_delta: float,
         is_final_exit: bool,
-    ) -> None:
+        reconciliation_id: Optional[str] = None,
+    ) -> bool:
         if self.broker.is_replay:
             position.realized_pnl += pnl_delta
             if is_final_exit and position.realized_pnl < 0:
                 self.state.losing_trades_today += 1
-            return
+            return True
 
         try:
-            losing_trades, total_trade_pnl = _record_daily_trade_exit(
+            losing_trades, total_trade_pnl, recorded = _record_daily_trade_exit(
                 self._daily_loss_state_path(trading_day),
                 trading_day,
-                position.option_symbol,
+                _daily_loss_trade_key(position.option_symbol),
                 pnl_delta,
                 is_final_exit,
+                reconciliation_id,
             )
             position.realized_pnl = total_trade_pnl
             self.state.losing_trades_today = max(self.state.losing_trades_today, losing_trades)
+            return recorded
         except (OSError, TypeError, ValueError):
             logger.exception("could not persist daily trade loss state")
             position.realized_pnl += pnl_delta
@@ -442,6 +496,27 @@ class BaseStrategyEngine:
                     self.state.losing_trades_today,
                     self.cfg.max_losing_trades_per_day,
                 )
+            return True
+
+    def _confirmed_stop_fill_price(self, position: Position, status: dict, ts: datetime) -> Optional[float]:
+        order_id = str(position.protective_stop_order_id or "")
+        try:
+            price = float(status.get("average_price") or 0)
+        except (TypeError, ValueError, OverflowError):
+            price = 0.0
+        if math.isfinite(price) and price > 0:
+            return price
+        path = self._daily_loss_state_path(ts.date())
+        state = _read_daily_loss_state(path, ts.date())
+        self._loss_reconciliation_pending = True
+        if order_id not in state["pending_reconciliation"]:
+            _mark_loss_reconciliation(path, ts.date(), order_id)
+            self._record_alert(
+                ts, "RISK",
+                f"{position.option_type} protective SL {order_id} filled but average fill price "
+                "is unavailable; strategy entries blocked pending reconciliation",
+            )
+        return None
 
     def restore_open_position(
         self,
@@ -476,7 +551,7 @@ class BaseStrategyEngine:
             realized_pnl=_read_open_trade_pnl(
                 self._daily_loss_state_path(entry_time.date()),
                 entry_time.date(),
-                side_state.option_symbol or "",
+                _daily_loss_trade_key(side_state.option_symbol or ""),
             ),
             entry_time=entry_time,
             option_stop_level=stop_level,
@@ -1037,9 +1112,9 @@ class BaseStrategyEngine:
                     )
                     return
                 if broker_quantity <= 0:
-                    sl_price = float(
-                        protective_status.get("average_price") or pos.option_stop_level
-                    )
+                    sl_price = self._confirmed_stop_fill_price(pos, protective_status, ts)
+                    if sl_price is None:
+                        return
                     pos.pending_exit = None
                     self._persist_exit_intent(pos)
                     self._complete_position_exit(
@@ -1049,6 +1124,7 @@ class BaseStrategyEngine:
                         sl_price,
                         f"Protective SL {protective_order_id} filled",
                         is_hard_sl=not (self._is_hd_strategy() and pos.breakeven_armed),
+                        reconciliation_id=protective_order_id,
                     )
                     self._record_alert(
                         ts,
@@ -1161,6 +1237,7 @@ class BaseStrategyEngine:
         reason: str,
         is_hard_sl: bool = False,
         row: Optional[pd.Series] = None,
+        reconciliation_id: Optional[str] = None,
     ) -> None:
         pos = side_state.position
         if pos is None:
@@ -1168,9 +1245,18 @@ class BaseStrategyEngine:
         qty = min(quantity, pos.quantity)
         pnl_entry_price = self._pnl_entry_price(pos)
         trade_pnl = (exit_ltp - pnl_entry_price) * qty
-        self.realized_pnl += trade_pnl
         is_final_exit = qty >= pos.quantity
-        self._record_trade_exit_pnl(pos, ts.date(), trade_pnl, is_final_exit)
+        recorded = self._record_trade_exit_pnl(pos, ts.date(), trade_pnl, is_final_exit, reconciliation_id)
+
+        if not recorded:
+            pos.quantity -= qty
+            if pos.quantity <= 0:
+                side_state.position = None
+                if hasattr(side_state, "setup_active"):
+                    self.signal_provider.reset_after_entry(side_state)
+            return
+
+        self.realized_pnl += trade_pnl
 
         pos.quantity -= qty
         pos.progress_status = "Monitoring position"
@@ -1907,6 +1993,21 @@ class BaseStrategyEngine:
                 )
             return
 
+        self._sync_daily_loss_count(ts.date())
+        if getattr(self, "_loss_reconciliation_pending", False):
+            side_state.entry_block_reason = "daily-loss-reconciliation-pending"
+            self._record_alert(ts, "RISK", "Trade skipped: daily loss reconciliation pending")
+            return
+        if self.state.losing_trades_today >= self.cfg.max_losing_trades_per_day:
+            side_state.entry_block_reason = "daily-losing-trade-cap"
+            self._record_alert(
+                ts,
+                "RISK",
+                f"Trade skipped: daily losing-trade cap reached "
+                f"({self.state.losing_trades_today}/{self.cfg.max_losing_trades_per_day})",
+            )
+            return
+
         if not self.broker.is_replay and side_state.option_symbol:
             try:
                 open_orders = self.broker.get_open_orders()
@@ -1959,17 +2060,6 @@ class BaseStrategyEngine:
                 "RISK",
                 f"{side} entry blocked: HD entry cutoff reached at "
                 f"{self.cfg.entry_cutoff.strftime('%H:%M')}",
-            )
-            return
-
-        self._sync_daily_loss_count(ts.date())
-        if self.state.losing_trades_today >= self.cfg.max_losing_trades_per_day:
-            side_state.entry_block_reason = "daily-losing-trade-cap"
-            self._record_alert(
-                ts,
-                "RISK",
-                f"Trade skipped: daily losing-trade cap reached "
-                f"({self.state.losing_trades_today}/{self.cfg.max_losing_trades_per_day})",
             )
             return
 

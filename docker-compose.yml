@@ -28,6 +28,7 @@ services:
       API_TARGET: http://127.0.0.1:5003
       BACKEND_URL: http://127.0.0.1:5003
       NODE_ENV: development
+      DB_URL: sqlite:////app/data/trading.db
     ports:
       - "${DASHBOARD_BIND_ADDRESS:-127.0.0.1}:${DASHBOARD_HOST_PORT:-3005}:3000"
       - "${DASHBOARD_BIND_ADDRESS:-127.0.0.1}:4000:4000"

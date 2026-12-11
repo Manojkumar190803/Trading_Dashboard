@@ -18,11 +18,12 @@ import subprocess
 import sys
 import time
 import threading
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional
 from urllib.error import URLError
 from urllib.request import urlopen
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,6 +59,10 @@ def _load_config() -> Optional[dict[str, Any]]:
     api_url = os.getenv('STRATEGY_DASHBOARD_API_URL', '').strip()
     if api_url:
         try:
+            parts = urlsplit(api_url)
+            query = dict(parse_qsl(parts.query, keep_blank_values=True))
+            query['includeArchived'] = 'true'
+            api_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
             with urlopen(api_url, timeout=5) as response:
                 payload = json.loads(response.read().decode('utf-8'))
             if not isinstance(payload, dict) or not isinstance(payload.get('instruments'), list):
@@ -151,6 +156,93 @@ def _managed_instruments(config: dict[str, Any]) -> dict[Any, dict[str, Any]]:
     }
 
 
+def _daily_loss_base(strategy: str, mode: str) -> Path:
+    strategy_key = ''.join(char for char in strategy.upper() if char.isalnum() or char in '-_')
+    if strategy_key in {'21EMA', 'EMA21'}:
+        strategy_key = 'EMA21'
+    mode_key = mode.strip().upper()
+    if not strategy_key or mode_key not in {'LIVE', 'TEST'}:
+        raise ValueError('invalid strategy or execution mode for daily loss state')
+    return LOGS_DIR / f'daily_loss_state_{strategy_key}_{mode_key}.json'
+
+
+def _apply_shared_loss_limits(instruments: dict[Any, dict[str, Any]]) -> dict[Any, dict[str, Any]]:
+    limits: dict[Path, int] = {}
+    for instrument in instruments.values():
+        base = _daily_loss_base(str(instrument.get('strategy') or '21EMA'), str(instrument.get('executionMode') or 'LIVE'))
+        limit = int(instrument.get('maxLosingTradesPerDay', 3))
+        if limit < 1:
+            raise ValueError('daily loss limit must be at least one')
+        limits[base] = min(limits.get(base, limit), limit)
+    return {
+        instrument_id: {
+            **instrument,
+            '_strategyLossLimit': limits[_daily_loss_base(
+                str(instrument.get('strategy') or '21EMA'), str(instrument.get('executionMode') or 'LIVE')
+            )],
+        }
+        for instrument_id, instrument in instruments.items()
+    }
+
+
+def _prepare_daily_loss_states(instruments: list[dict[str, Any]], trading_day: date) -> None:
+    groups: dict[Path, set[str]] = {}
+    for instrument in instruments:
+        if not isinstance(instrument, dict) or instrument.get('id') is None:
+            continue
+        instrument_id = str(instrument['id'])
+        if not instrument_id or any(not (char.isalnum() or char in '-_') for char in instrument_id):
+            raise ValueError('invalid instrument ID for daily loss state')
+        base = _daily_loss_base(str(instrument.get('strategy') or '21EMA'), str(instrument.get('executionMode') or 'LIVE'))
+        groups.setdefault(base, set()).add(instrument_id)
+
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    prefix = 'daily_loss_state_'
+    suffix = f'_{trading_day:%Y%m%d}.json'
+    legacy_ids = {
+        path.name[len(prefix):-len(suffix)]
+        for path in LOGS_DIR.glob(f'{prefix}*{suffix}')
+        if path.name[len(prefix):-len(suffix)].isdigit()
+    }
+    for base, instrument_ids in groups.items():
+        path = base.with_name(f'{base.stem}_{trading_day:%Y%m%d}{base.suffix}')
+        with path.open('a+', encoding='utf-8') as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            handle.seek(0)
+            content = handle.read()
+            payload = json.loads(content) if content else {
+                'trading_day': trading_day.isoformat(), 'losing_trades': 0, 'open_trade_pnl': {},
+            }
+            if not isinstance(payload, dict) or payload.get('trading_day') != trading_day.isoformat():
+                raise ValueError(f'invalid daily loss state: {path}')
+            migrated = set(payload.get('migrated_legacy_instruments', []))
+            seen_legacy = set(payload.get('seen_legacy_instruments', []))
+            if content and instrument_ids <= migrated and legacy_ids <= seen_legacy:
+                continue
+            for instrument_id in sorted(instrument_ids - migrated):
+                legacy = LOGS_DIR / f'daily_loss_state_{instrument_id}_{trading_day:%Y%m%d}.json'
+                if legacy.exists():
+                    data = json.loads(legacy.read_text(encoding='utf-8'))
+                    if not isinstance(data, dict) or data.get('trading_day') != trading_day.isoformat():
+                        raise ValueError(f'invalid legacy daily loss state: {legacy}')
+                    payload['losing_trades'] = int(payload.get('losing_trades', 0)) + int(data.get('losing_trades', 0))
+                    for symbol, pnl in data.get('open_trade_pnl', {}).items():
+                        payload.setdefault('open_trade_pnl', {})[f'{instrument_id}|{symbol}'] = float(pnl)
+                    payload.setdefault('pending_reconciliation', {})['legacy-import'] = (
+                        'Review historical fills and reconcile the imported daily loss count before new entries'
+                    )
+                migrated.add(instrument_id)
+            if legacy_ids - seen_legacy:
+                payload.setdefault('pending_reconciliation', {})['legacy-import'] = (
+                    'Review legacy instrument IDs and their historical modes: ' + ', '.join(sorted(legacy_ids - seen_legacy))
+                )
+                payload['seen_legacy_instruments'] = sorted(seen_legacy | legacy_ids)
+            payload['migrated_legacy_instruments'] = sorted(migrated)
+            handle.seek(0)
+            handle.truncate()
+            json.dump(payload, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
 def _start_strategy(instrument: dict[str, Any]) -> Optional[subprocess.Popen]:
     """Start monitoring a strategy for the given instrument."""
     inst_id = instrument.get('id', 'unknown')
@@ -212,6 +304,7 @@ def _strategy_environment(
     strategy_key = str(instrument.get('strategy', '21EMA')).strip().upper()
     if strategy_key in {'21EMA', 'EMA21'}:
         strategy_key = 'EMA21'
+    execution_mode = str(instrument.get('executionMode', 'LIVE')).strip().upper()
     trailing = trailing_config or {}
 
     if strategy_key == 'EMA21':
@@ -224,11 +317,11 @@ def _strategy_environment(
         environment.pop('SHARED_SL_COUNT_FILE', None)
 
     environment.update({
-        'INSTRUMENT_EXECUTION_MODE': str(instrument.get('executionMode', 'LIVE')).upper(),
+        'INSTRUMENT_EXECUTION_MODE': execution_mode,
         'INSTRUMENT_ID': str(instrument.get('id', instrument.get('brokerSymbol', 'default'))),
         'INSTRUMENT_NAME': str(instrument.get('name', instrument.get('brokerSymbol', 'Unknown'))),
-        'MAX_LOSING_TRADES_PER_DAY': str(instrument.get('maxLosingTradesPerDay', 3)),
-        'DAILY_LOSS_STATE_FILE': str(LOGS_DIR / f"daily_loss_state_{instrument.get('id', instrument.get('brokerSymbol', 'default'))}.json"),
+        'MAX_LOSING_TRADES_PER_DAY': str(instrument.get('_strategyLossLimit', instrument.get('maxLosingTradesPerDay', 3))),
+        'DAILY_LOSS_STATE_FILE': str(_daily_loss_base(strategy_key, execution_mode)),
         'PARTIAL_BOOKING_ENABLED': str(trailing.get('partialBookingEnabled', True)).lower(),
         'PARTIAL_BOOKING_RR': str(trailing.get('partialBookingRR', 2.0)),
         'PARTIAL_BOOKING_LOTS': str(trailing.get('partialBookingLots', 1)),
@@ -327,7 +420,7 @@ def _runtime_signature(instrument: dict[str, Any], trailing: dict[str, Any]) -> 
         trailing.get('partialBookingRR', 2.0),
         trailing.get('partialBookingLots', 1),
         trailing.get('partialBookingIntervalRR', 0.5),
-        instrument.get('maxLosingTradesPerDay', 3),
+        instrument.get('_strategyLossLimit', instrument.get('maxLosingTradesPerDay', 3)),
         str(instrument.get('executionMode', 'LIVE')).upper(),
         trailing.get('breakEvenRR'),
         trailing.get('trailStepRR'),
@@ -414,9 +507,10 @@ def monitor_instruments() -> None:
             current_config = _load_config()
             if current_config is None:
                 continue
+            _prepare_daily_loss_states(current_config.get('instruments', []), datetime.now().date())
             _current_trailing_config = current_config.get('trailingStopsConfig', {})
-            current_instruments = _managed_instruments(current_config)
-            last_instruments = _managed_instruments(last_config)
+            current_instruments = _apply_shared_loss_limits(_managed_instruments(current_config))
+            last_instruments = _apply_shared_loss_limits(_managed_instruments(last_config))
             
             # Find new or toggled instruments
             for inst_id, instrument in current_instruments.items():

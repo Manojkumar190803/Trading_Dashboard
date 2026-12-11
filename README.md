@@ -118,9 +118,12 @@ order acknowledgement:
   until the broker confirms it. A rejected exit re-places the protective SL.
 - If the broker position becomes smaller than the tracked quantity (for
   example after a manual partial exit), the protective SL is resized to match.
-- A stop that fills at the broker is booked through the normal exit path, so
-  realized P&L and the daily losing-trade cap include it.
-- The daily losing-trade limit is counted per instrument.
+- A stop that fills at the broker is booked through the normal exit path using
+  its confirmed average fill price. New strategy entries remain blocked if the
+  fill price is unavailable, until reconciliation succeeds.
+- The daily losing-trade count is shared across CE/PE and instruments for each
+  strategy and execution mode. LIVE and TEST counts are separate. If active
+  instruments use different limits, the lowest limit applies to that group.
 - If the broker omits the fill price for a completed EMA21 entry, the engine
   waits 30 seconds and then protects the position using the entry trigger as an
   estimate and raises a risk alert to verify it.
@@ -128,6 +131,23 @@ order acknowledgement:
 The dashboard shows a "Broker data is stale" warning when positions and orders
 have not been re-read from Angel One for five minutes, even if live prices are
 still updating.
+
+When upgrading mid-session, existing same-day per-instrument loss counters are
+imported into the shared strategy counter without deleting the original files.
+Because old counters may have missed broker-side stop losses, new entries stay
+blocked until the broker trade history has been reviewed. After confirming the
+strategy-wide loss count, use the following maintenance command, replacing the
+date and both counts with reviewed values:
+
+```bash
+docker compose exec trading_platform python -m scripts.reconcile_daily_loss \
+  --strategy 21EMA --mode LIVE --date YYYY-MM-DD \
+  --expected-count IMPORTED_COUNT --confirmed-count VERIFIED_COUNT \
+  --confirm-broker-history-reviewed
+```
+
+The command refuses a changed counter and does not clear unrelated unresolved
+stop-fill blocks. Do not remove those blocks without reconciling broker fills.
 
 For a one-week Angel One historical run using 1-minute closes as the available
 historical approximation of ticks:
@@ -213,31 +233,46 @@ openalgo_buying_setups/
 
 ---
 
-## Database (Phase 9: ✅ Complete)
+## Database
 
-The system now includes PostgreSQL database integration for persistent data storage:
+The application uses SQLite for persistent data storage. Docker stores the database in `data/trading.db`, which is mounted into the container.
+
+For local, read-only database access:
+
+```bash
+./sqlite.sh --start   # Check availability and integrity
+./sqlite.sh --tables  # List tables
+./sqlite.sh --open    # Open sqlite3; enter .quit to exit
+```
+
+SQLite is file-based; these commands do not start a database server or trading services. Database records are in `data/trading.db`; logs and other state under `logs/` must be backed up separately.
 
 ### Quick Setup
 ```bash
-# 1. Ensure PostgreSQL is running on localhost:5432
-# 2. Verify credentials in .env (user: astro, password: astro)
-# 3. Docker handles database connection automatically via host.docker.internal
-
-# 4. Check database schema
+# Check database schema
 docker compose exec trading_platform python core/db_migrations.py --info
 
-# 5. Test API endpoints
+# Test API endpoints
 curl http://localhost:5003/api/health
 curl http://localhost:5003/api/db/trades
 curl http://localhost:5003/api/db/positions
 ```
 
 ### Architecture
-- **Database**: PostgreSQL 15+ on `localhost:5432`
+- **Database**: SQLite at `data/trading.db` (WAL mode, 30-second busy timeout)
 - **ORM**: SQLAlchemy 2.0 with SQLAlchemy ORM models
-- **Driver**: psycopg[binary] 3.1.0+ for Python 3.11 compatibility
-- **Tables**: 7 tables (trades, positions, orders, strategy_configs, daily_pnl, logs, account_summary)
+- **Tables**: Trades, positions, orders, instrument configuration, strategy settings and analytics
 - **API**: Flask REST endpoints on port 5003
+
+### Migrating Existing PostgreSQL Data
+
+Do not start the SQLite-backed application before copying data. In a maintenance window, stop application writers and back up the existing PostgreSQL database. Build the new image, set `SOURCE_DB_URL` in the shell to the existing PostgreSQL SQLAlchemy URL (without printing it), then run:
+
+```bash
+docker compose run --rm --no-deps -e SOURCE_DB_URL trading_platform python -m scripts.migrate_postgres_to_sqlite
+```
+
+The copy uses a read-only consistent PostgreSQL snapshot, checks row counts and foreign keys, and refuses to overwrite an existing `data/trading.db`. It leaves PostgreSQL unchanged. Confirm the copied instrument configuration and account data before starting trading. Changes made to PostgreSQL after the copy are not synchronized. For local execution outside Docker, change any existing `DB_URL` in `.env` to `sqlite:///data/trading.db` after migrating. Back up SQLite with SQLite's backup API rather than copying the database file alone while WAL mode is active.
 
 ### Available Database Tables
 | Table | Purpose | Rows |
@@ -292,8 +327,8 @@ For dashboard pages, instrument configuration, and the API/data flow, see
 ## Environment Variables
 
 ```env
-# Database (PostgreSQL)
-DB_URL=postgresql://USER:PASSWORD@host.docker.internal:5432/DATABASE
+# Database (local execution; Docker sets its own persistent path)
+DB_URL=sqlite:///data/trading.db
 
 # Angel One (SmartAPI)
 ANGEL_API_KEY=your_smartapi_key

@@ -4,10 +4,13 @@ Handles SQLAlchemy connection pooling and session lifecycle.
 """
 
 import os
+import fcntl
+from pathlib import Path
 from typing import Optional
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker, Session
-from sqlalchemy.pool import QueuePool
+from sqlalchemy.pool import QueuePool, StaticPool
 import logging
 
 logger = logging.getLogger(__name__)
@@ -31,7 +34,7 @@ class DatabaseConnection:
         Initialize database connection
         
         Args:
-            db_url: PostgreSQL connection string (uses DB_URL env if not provided)
+            db_url: SQLAlchemy connection string (uses DB_URL env if not provided)
             pool_size: Number of connections to maintain
             max_overflow: Additional connections allowed when pool exhausted
             echo: Print SQL queries if True
@@ -49,15 +52,37 @@ class DatabaseConnection:
             )
         
         try:
-            cls._engine = create_engine(
-                connection_url,
-                poolclass=QueuePool,
-                pool_size=pool_size,
-                max_overflow=max_overflow,
-                echo=echo,
-                pool_pre_ping=True,  # Verify connections before using
-                pool_recycle=3600,   # Recycle connections every hour
-            )
+            parsed_url = make_url(connection_url)
+            if parsed_url.get_backend_name() == "sqlite":
+                database = parsed_url.database
+                in_memory = not database or database == ":memory:"
+                if not in_memory:
+                    Path(database).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+                options = {"connect_args": {"check_same_thread": False, "timeout": 30}, "echo": echo}
+                if in_memory:
+                    options["poolclass"] = StaticPool
+                cls._engine = create_engine(connection_url, **options)
+
+                @event.listens_for(cls._engine, "connect")
+                def configure_sqlite(dbapi_connection, _connection_record):
+                    cursor = dbapi_connection.cursor()
+                    try:
+                        cursor.execute("PRAGMA busy_timeout=30000")
+                        cursor.execute("PRAGMA foreign_keys=ON")
+                        if not in_memory:
+                            cursor.execute("PRAGMA journal_mode=WAL")
+                    finally:
+                        cursor.close()
+            else:
+                cls._engine = create_engine(
+                    connection_url,
+                    poolclass=QueuePool,
+                    pool_size=pool_size,
+                    max_overflow=max_overflow,
+                    echo=echo,
+                    pool_pre_ping=True,
+                    pool_recycle=3600,
+                )
             
             # Test connection
             with cls._engine.connect() as conn:
@@ -127,14 +152,26 @@ def init_db_connection():
     
     db_url = os.getenv(
         "DB_URL",
-        "postgresql://astro:astro@host.docker.internal:5432/TRADING_SETUPS"
+        "sqlite:///data/trading.db"
     )
     
-    DatabaseConnection.initialize(db_url=db_url)
-    engine = DatabaseConnection.get_engine()
-    
-    # Create all tables
-    create_all_tables(engine)
+    def initialize_schema():
+        try:
+            DatabaseConnection.initialize(db_url=db_url)
+            create_all_tables(DatabaseConnection.get_engine())
+        except Exception:
+            DatabaseConnection.close_all()
+            raise
+
+    parsed_url = make_url(db_url)
+    if parsed_url.get_backend_name() == "sqlite" and parsed_url.database not in (None, "", ":memory:"):
+        database_path = Path(parsed_url.database).expanduser().resolve()
+        database_path.parent.mkdir(parents=True, exist_ok=True)
+        with Path(f"{database_path}.init.lock").open("a") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            initialize_schema()
+    else:
+        initialize_schema()
 
 
 if __name__ == "__main__":

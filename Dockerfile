@@ -42,6 +42,7 @@ COPY export_dashboard_data.py .
 COPY api_server.py .
 COPY core ./core
 COPY strategies ./strategies
+COPY scripts ./scripts
 COPY pytest.ini .
 COPY .env.example .env.example
 COPY container_supervisor.py .

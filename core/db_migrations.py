@@ -146,11 +146,6 @@ if __name__ == "__main__":
     # Set database URL if provided
     if args.db_url:
         os.environ["DB_URL"] = args.db_url
-    elif "DB_URL" not in os.environ:
-        # Use default only if not set in environment
-        db_url = "postgresql://astro:astro@host.docker.internal:5432/TRADING_SETUPS"
-        logger.info(f"Using default database URL (set DB_URL env to override)")
-        os.environ["DB_URL"] = db_url
     
     try:
         # Initialize connection

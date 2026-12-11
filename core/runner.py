@@ -1185,18 +1185,16 @@ def _clear_positions_missing_from_broker(
                         order_status in {"complete", "filled", "executed"}
                         and position.pending_exit is None
                     ):
-                        try:
-                            fill_price = float(
-                                status.get("average_price") or position.option_stop_level
-                            )
-                        except (TypeError, ValueError, OverflowError):
-                            fill_price = position.option_stop_level
+                        fill_price = engine._confirmed_stop_fill_price(position, status, now)
+                        if fill_price is None:
+                            continue
                         # Book the broker-side stop through the normal exit path so
                         # realized P&L and the losing-trade cap include this loss.
                         engine._complete_position_exit(
                             side_state, now, position.quantity, fill_price,
                             f"Protective SL {order_id} filled at broker",
                             is_hard_sl=not (engine._is_hd_strategy() and position.breakeven_armed),
+                            reconciliation_id=order_id,
                         )
                 except Exception as exc:
                     logger.warning(

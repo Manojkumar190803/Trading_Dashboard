@@ -1,14 +1,13 @@
-"""Best-effort PostgreSQL persistence for live trading data.
+"""Best-effort database persistence for live trading data.
 
 Every public function swallows its own errors so a database outage can never
-interrupt order handling. Nothing is written unless DB_URL is configured.
+interrupt order handling.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -34,8 +33,6 @@ _OPTION_SYMBOL = re.compile(r"[A-Z]+\d{2}[A-Z]{3}\d{2}\d+(?:CE|PE)")
 
 def _ready() -> bool:
     global _next_init_attempt
-    if not os.getenv("DB_URL"):
-        return False
     from core.db_connection import DatabaseConnection, init_db_connection
 
     if DatabaseConnection.is_initialized():
@@ -56,8 +53,6 @@ def _ready() -> bool:
 
 def _submit(function, *args) -> None:
     global _executor
-    if not os.getenv("DB_URL"):
-        return
     if _executor is None:
         _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-sync")
     _executor.submit(_safe, function, *args)
@@ -203,8 +198,6 @@ def _write_strategy_config(strategy_name: str, symbol: str, payload: dict) -> No
 def sync_dashboard_snapshot(data: dict) -> None:
     """Mirror the broker snapshot into orders, positions, account_summary and daily_pnl."""
     global _last_snapshot_at, _last_account_at
-    if not os.getenv("DB_URL"):
-        return
     now = time.monotonic()
     if now - _last_snapshot_at < _SNAPSHOT_MIN_INTERVAL:
         return
