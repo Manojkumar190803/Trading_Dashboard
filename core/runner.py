@@ -124,11 +124,11 @@ def _monitoring_csv_path(timestamp: datetime) -> Optional[Path]:
     return logs_dir / f"monitoring_{timestamp:%Y%m%d}.csv"
 
 
-def _persist_monitoring_row(row: dict[str, object]) -> None:
+def _persist_monitoring_row(row: dict[str, object], csv_path: Optional[Path] = None) -> None:
     timestamp = pd.to_datetime(row.get("timestamp"), errors="coerce")
     if pd.isna(timestamp):
         return
-    csv_path = _monitoring_csv_path(timestamp.to_pydatetime())
+    csv_path = csv_path or _monitoring_csv_path(timestamp.to_pydatetime())
     if csv_path is None:
         return
     csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -254,7 +254,7 @@ def _persist_setup_status_monitoring(
                     return
         except OSError as exc:
             logger.warning("could not check duplicate setup status: %s", exc)
-    _persist_monitoring_row(row)
+    _persist_monitoring_row(row, csv_path)
 
 
 def _persist_live_setup_status_monitoring(
@@ -588,6 +588,39 @@ def _load_persisted_trade_alerts(
         )
 
 
+def _restore_ema21_trailing(engine: BaseStrategyEngine, side: str, alerts: list[dict[str, str]]) -> None:
+    position = engine._side_state(side).position
+    if position is None or not engine._is_ema21_strategy():
+        return
+    for alert in alerts:
+        message = str(alert.get("message") or "")
+        if alert.get("category") not in {"TSL", "TARGET"} or not message.startswith(f"{side} "):
+            continue
+        try:
+            alert_time = datetime.fromisoformat(str(alert["timestamp"])).replace(tzinfo=None)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if alert_time < position.entry_time.replace(tzinfo=None):
+            continue
+        milestone = re.search(r"\b([\d.]+)\s+RR\b", message)
+        if milestone is None:
+            continue
+        level_match = re.search(r"local (?:TSL(?: raised to|=)|SL=)\s*([\d.]+)", message)
+        if level_match:
+            level = float(level_match.group(1))
+        elif "local SL to entry" in message or "local SL moved to entry" in message:
+            level = position.entry_price
+        else:
+            continue
+        if not np.isfinite(level):
+            continue
+        position.breakeven_armed = True
+        position.t1_done = True
+        position.highest_rr_step = max(position.highest_rr_step, float(milestone.group(1)))
+        position.option_stop_level = max(position.option_stop_level, level)
+        position.trailing_sl_level = max(position.trailing_sl_level or level, level)
+
+
 def _restore_open_positions(engine: BaseStrategyEngine, broker: AngelOneBroker, trading_day: date) -> None:
     """Restore matching Angel One positions and open entry orders after restart."""
     path = _trade_alert_path(trading_day, engine.cfg.option_index_symbol)
@@ -820,7 +853,12 @@ def _restore_open_positions(engine: BaseStrategyEngine, broker: AngelOneBroker, 
                     logger.warning("cannot confirm entry fill for %s: %s", symbol, exc)
                     continue
                 avg_price_raw = order_status.get("average_price")
-                if str(order_status.get("order_status") or order_status.get("status") or "").lower() not in {"complete", "filled", "executed"}:
+                restore_state = str(order_status.get("order_status") or order_status.get("status") or "").lower()
+                part_filled_and_closed = (
+                    restore_state in {"cancelled", "canceled"}
+                    and engine._entry_filled_quantity(live_pending, order_status) > 0
+                )
+                if restore_state not in {"complete", "filled", "executed"} and not part_filled_and_closed:
                     logger.warning("cannot restore %s without a completed entry order", symbol)
                     continue
             elif engine._is_hd_strategy() and live_pending.order_id:
@@ -937,6 +975,8 @@ def _restore_open_positions(engine: BaseStrategyEngine, broker: AngelOneBroker, 
         side_state = engine._side_state(side)
         was_uncertain = side_state.order_submission_uncertain
         already_restored = side_state.position is not None
+        if engine._is_ema21_strategy():
+            risk = str(entry_price - float(stop))
         engine.restore_open_position(
             side,
             quantity,
@@ -947,12 +987,19 @@ def _restore_open_positions(engine: BaseStrategyEngine, broker: AngelOneBroker, 
             float(risk),
         )
         if not already_restored:
+            _restore_ema21_trailing(engine, side, alerts)
             engine._restore_exit_intent(side_state.position)
         side_state.order_submission_uncertain = False
         engine.total_entries = max(
             engine.total_entries,
             sum(row.get("category") == "ENTRY" for row in alerts),
         )
+        if open_orders is None and not already_restored:
+            engine._record_alert(
+                _now_ist_naive(), "RISK",
+                f"{side} restored position without broker order confirmation for {symbol}; "
+                "check protective SL immediately",
+            )
         if open_orders is not None and not already_restored and side_state.position.pending_exit is None:
             protective_orders = [
                 order for order in open_orders
@@ -960,27 +1007,24 @@ def _restore_open_positions(engine: BaseStrategyEngine, broker: AngelOneBroker, 
                 and str(order.get("action") or order.get("side") or "").upper() == "SELL"
                 and engine._is_strategy_order(order, _alert_order_ids(alerts))
             ]
-            expected_stop = float(stop)
-            matching_protective_order = any(
-                abs(float(order.get("trigger_price") or order.get("trigger") or 0) - expected_stop)
-                <= engine.cfg.option_tick_size
-                for order in protective_orders
-            )
-            matching_protective = next(
-                (
-                    order for order in protective_orders
-                    if abs(float(order.get("trigger_price") or order.get("trigger") or 0) - expected_stop)
-                    <= engine.cfg.option_tick_size
-                ),
-                None,
-            )
-            if matching_protective is not None:
-                engine._side_state(side).position.protective_stop_order_id = str(
-                    matching_protective.get("orderid") or matching_protective.get("order_id") or ""
-                )
-            has_protective_order = matching_protective_order
-            if not has_protective_order:
-                engine._place_protective_stop(side, engine._side_state(side).position, entry_time)
+            restored_position = side_state.position
+            matching_protective = None
+            if len(protective_orders) == 1:
+                order = protective_orders[0]
+                try:
+                    order_trigger = float(order.get("trigger_price") or order.get("trigger") or 0)
+                    order_quantity = int(float(order.get("quantity") or order.get("qty") or 0))
+                except (TypeError, ValueError, OverflowError):
+                    order_trigger, order_quantity = 0, 0
+                order_id = str(order.get("orderid") or order.get("order_id") or "")
+                if order_id and np.isfinite(order_trigger) and order_trigger > 0 and order_quantity == quantity:
+                    matching_protective = order
+                    restored_position.protective_stop_order_id = order_id
+                    engine._adopt_higher_stop(restored_position, order_trigger)
+                    if order_trigger + 1e-9 < restored_position.option_stop_level:
+                        restored_position.protective_stop_retry_at = _now_ist_naive()
+            if matching_protective is None:
+                engine._place_protective_stop(side, restored_position, entry_time)
         logger.info("restored open %s position from Angel One: %s qty=%s", side, symbol, quantity)
 
     for order in open_orders or []:
@@ -1104,6 +1148,9 @@ def _clear_positions_missing_from_broker(
             if quantity > 0:
                 if not getattr(engine.broker, "requires_position_reconciliation", False):
                     continue
+                if position.pending_exit is None and quantity < position.quantity:
+                    engine._reconcile_reduced_position(side, position, quantity, now)
+                    continue
                 if position.protective_stop_order_id:
                     try:
                         status = broker.get_order_status(position.protective_stop_order_id)
@@ -1136,9 +1183,21 @@ def _clear_positions_missing_from_broker(
                         continue
                     if (
                         order_status in {"complete", "filled", "executed"}
-                        and not (engine._is_hd_strategy() and position.breakeven_armed)
+                        and position.pending_exit is None
                     ):
-                        engine._record_hard_sl_hit(now)
+                        try:
+                            fill_price = float(
+                                status.get("average_price") or position.option_stop_level
+                            )
+                        except (TypeError, ValueError, OverflowError):
+                            fill_price = position.option_stop_level
+                        # Book the broker-side stop through the normal exit path so
+                        # realized P&L and the losing-trade cap include this loss.
+                        engine._complete_position_exit(
+                            side_state, now, position.quantity, fill_price,
+                            f"Protective SL {order_id} filled at broker",
+                            is_hard_sl=not (engine._is_hd_strategy() and position.breakeven_armed),
+                        )
                 except Exception as exc:
                     logger.warning(
                         "could not cancel stale protective stop %s: %s",
@@ -1230,7 +1289,8 @@ def _reconcile_pending_entry_fills(
             order_status = str(
                 status.get("order_status") or status.get("status") or ""
             ).lower()
-            if order_status in {"cancelled", "rejected", "failed"}:
+            filled_quantity = engine._entry_filled_quantity(pending, status)
+            if order_status in {"cancelled", "canceled", "rejected", "failed"} and filled_quantity <= 0:
                 engine._record_alert(
                     datetime.now(), "CANCEL",
                     f"{side} entry order {order_status} before tick activation",
@@ -1240,7 +1300,13 @@ def _reconcile_pending_entry_fills(
                 _reset_signal_state(engine, side_state)
                 continue
             if order_status not in {"complete", "filled", "executed"}:
-                continue
+                if filled_quantity <= 0:
+                    continue
+                if order_status not in {"cancelled", "canceled", "rejected", "failed"}:
+                    # Part-filled entry: cancel the remainder, then protect what filled.
+                    closed_status = engine._close_partial_entry(side, pending, now)
+                    if closed_status is None:
+                        continue
 
             # Reuse broker position reconciliation so the local Position and
             # protective stop are established before the first live tick.

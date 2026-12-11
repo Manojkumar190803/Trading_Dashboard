@@ -4,6 +4,7 @@
  */
 
 import express from 'express'
+import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
@@ -62,20 +63,55 @@ app.get('/dashboard-stream', (req, res) => {
   })
 })
 
-// CORS middleware - handle preflight requests and set CORS headers on all responses
+// CORS: only the dashboard's own origins may call this API from a browser.
+const allowedOrigins = (process.env.DASHBOARD_ALLOWED_ORIGINS
+  || 'http://localhost:3000,http://127.0.0.1:3000,http://localhost:3005,http://127.0.0.1:3005,http://localhost:4000,http://127.0.0.1:4000')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean)
+const apiToken = (process.env.DASHBOARD_API_TOKEN || '').trim()
+
+if (!apiToken) {
+  console.warn('DASHBOARD_API_TOKEN is not set: reset/export endpoints are unauthenticated. Keep the port on localhost or set a token.')
+}
+
 app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*')
+  const origin = req.headers.origin
+  if (origin && allowedOrigins.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin)
+    res.setHeader('Vary', 'Origin')
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-API-Token')
   res.setHeader('Access-Control-Max-Age', '3600')
-  
+
   // Handle preflight OPTIONS request
   if (req.method === 'OPTIONS') {
     res.status(200).end()
     return
   }
-  
+
   next()
+})
+
+// State-changing requests need the shared token when one is configured.
+app.use((req, res, next) => {
+  if (!apiToken || ['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    next()
+    return
+  }
+  const supplied = Buffer.from(String(req.headers['x-api-token'] || ''))
+  const expected = Buffer.from(apiToken)
+  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+    res.status(401).json({ error: 'Unauthorized' })
+    return
+  }
+  next()
+})
+
+const backendHeaders = () => ({
+  'Content-Type': 'application/json',
+  ...(apiToken ? { 'X-API-Token': apiToken } : {}),
 })
 
 /**
@@ -376,7 +412,7 @@ app.post('/api/analytics/daily/reset', async (req, res) => {
     const suffix = query.size ? `?${query.toString()}` : ''
     const response = await fetch(`${backendUrl}/api/analytics/daily/reset${suffix}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: backendHeaders(),
       body: JSON.stringify(req.body),
     })
     const data = await response.json()
@@ -406,7 +442,7 @@ app.post('/api/symbols/validate', async (req, res) => {
     const backendUrl = process.env.BACKEND_URL || 'http://strategy_worker:5003'
     const response = await fetch(`${backendUrl}/api/symbols/validate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: backendHeaders(),
       body: JSON.stringify(req.body),
     })
     const data = await response.json()
@@ -417,7 +453,7 @@ app.post('/api/symbols/validate', async (req, res) => {
   }
 })
 
-app.listen(PORT, () => {
+app.listen(PORT, process.env.API_BIND_HOST || '0.0.0.0', () => {
   console.log(`Analytics API server running on port ${PORT}`)
   console.log(`Logs directory: ${LOGS_DIR}`)
 })

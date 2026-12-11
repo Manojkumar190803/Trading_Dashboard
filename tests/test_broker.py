@@ -1,7 +1,7 @@
 """Tests for core.broker implementations."""
 
 import json
-from datetime import date
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -15,8 +15,10 @@ from core.broker import (
     HistoricalReplayBroker,
     TestTradingBroker,
 )
-from core.models import OrderSide
+from core.engine import BaseStrategyEngine
+from core.models import OrderSide, Position, RiskConfig, StrategyConfig
 from core.option_contracts import select_option_contract
+from strategies.ema21 import EMA21SignalProvider
 
 SL_ORDER = {
     "orderid": "SL-1",
@@ -232,6 +234,47 @@ def test_modify_does_not_lower_manually_raised_sell_stop(broker, client):
     broker.modify_stop_limit_order("SL-1", "NIFTY15DEC2625950PE", OrderSide.SELL, 65, 228.10, 227.10)
 
     assert client.modified == []
+
+
+def test_tick_retries_failed_broker_trailing_until_confirmed(broker, client, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    client.orders = [dict(SL_ORDER)]
+    attempts = []
+
+    def modify(params):
+        attempts.append(params)
+        if len(attempts) <= 2:
+            raise AngelAPIError("not a registered IP")
+        client.orders[0].update({
+            "triggerprice": params["triggerprice"],
+            "price": params["price"],
+            "quantity": params["quantity"],
+        })
+        return {"orderid": "SL-1"}
+
+    client.modify_order = modify
+    engine = BaseStrategyEngine(
+        StrategyConfig(option_lot_size=65, stop_buffer_points=1.0, partial_booking_enabled=False),
+        RiskConfig(), broker, EMA21SignalProvider(),
+    )
+    engine.state.pe.position = Position(
+        option_symbol="NIFTY15DEC2625950PE", option_type="PE",
+        quantity=65, initial_quantity=65, entry_price=140.0,
+        entry_time=datetime(2026, 12, 11, 10), option_stop_level=130.0,
+        option_entry_trigger=140.0, option_risk_points=10.0,
+        protective_stop_order_id="SL-1",
+    )
+    now = datetime(2026, 12, 11, 10, 5)
+
+    engine.process_tick("PE", 155.0, now)
+    assert engine.state.pe.position.option_stop_level == 145.0
+    assert client.orders[0]["triggerprice"] == "132.85"
+    assert any("update unconfirmed" in alert.message for alert in engine.alerts)
+    engine.process_tick("PE", 155.0, now + timedelta(seconds=15))
+
+    assert client.orders[0]["triggerprice"] == "145.00"
+    assert client.orders[0]["price"] == "144.00"
+    assert engine.state.pe.position.protective_stop_retry_at is None
 
 
 def test_cancel_uses_the_known_variety_or_tries_both(broker, client):

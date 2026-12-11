@@ -1,6 +1,7 @@
 """Tests for replay option symbol fallback helpers in core.runner."""
 
-from datetime import datetime
+import json
+from datetime import date, datetime
 from types import SimpleNamespace
 
 import pandas as pd
@@ -292,13 +293,22 @@ def test_filled_protective_stop_counts_toward_daily_cap_and_blocks_entry(
     tmp_path,
 ):
     count_file = tmp_path / "sl_hits.json"
-    count_file.write_text('{"count": 1}', encoding="utf-8")
+    count_file.write_text('{"count": 0}', encoding="utf-8")
     monkeypatch.setenv("SHARED_SL_COUNT_FILE", str(count_file))
+    loss_state_file = tmp_path / "daily_loss_state_EMA21_LIVE_20260904.json"
+    loss_state_file.write_text(
+        '{"trading_day":"2026-09-04","losing_trades":1,"open_trade_pnl":{}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DAILY_LOSS_STATE_FILE", str(tmp_path / "daily_loss_state_EMA21_LIVE.json"))
+    monkeypatch.setattr(runner, "_now_ist_naive", lambda: datetime(2026, 9, 4, 12, 0))
 
     engine = _engine_with_position()
-    engine.risk.max_sl_per_day = 2
+    engine.risk.max_sl_per_day = 5
+    engine.cfg.max_losing_trades_per_day = 2
+    engine.broker = PositionBookBroker([])
     engine.state.ce.position.protective_stop_order_id = "FILLED-SL"
-    broker = PositionBookBroker([])
+    broker = engine.broker
     monkeypatch.setattr(
         broker,
         "get_order_status",
@@ -308,8 +318,9 @@ def test_filled_protective_stop_counts_toward_daily_cap_and_blocks_entry(
     runner._clear_positions_missing_from_broker([engine], broker)
 
     assert engine.state.ce.position is None
-    assert engine.state.sl_hits_today == 2
+    assert engine.state.sl_hits_today == 1
     assert engine.total_hard_sl_hits == 1
+    assert json.loads(loss_state_file.read_text())["losing_trades"] == 2
 
     engine.state.ce.option_symbol = "NIFTY08SEP2623950CE"
     engine.place_pending_entry(
@@ -320,7 +331,7 @@ def test_filled_protective_stop_counts_toward_daily_cap_and_blocks_entry(
     )
 
     assert engine.state.ce.pending_entry is None
-    assert any("daily SL cap (2/2)" in alert.message for alert in engine.alerts)
+    assert any("daily losing-trade cap reached (2/2)" in alert.message for alert in engine.alerts)
 
 
 def test_position_reconciliation_preserves_local_position_when_book_unavailable():
@@ -676,6 +687,58 @@ def test_restore_open_position_parses_comma_separated_entry_alert(tmp_path, monk
     assert position.option_stop_level == 170.30
 
 
+@pytest.mark.parametrize("broker_stop", [280.0, 293.65, 300.0])
+def test_restore_preserves_trailing_and_never_replaces_existing_stop(tmp_path, monkeypatch, broker_stop):
+    monkeypatch.chdir(tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "trade_alerts_NIFTY_20261211.csv").write_text(
+        "timestamp,strategy,category,message\n"
+        '2026-12-11 11:54:13,EMA21SignalProvider,ENTRY,"Entered CE NIFTY15DEC2625650CE '
+        '@ 186.95, qty=130, trigger=186.45, SL=167.05, option_risk=19.40"\n'
+        "2026-12-11 12:57:01,EMA21SignalProvider,TSL,CE 7.0 RR (tick) — local TSL=293.65\n",
+        encoding="utf-8",
+    )
+
+    class PositionBroker(ConsoleBroker):
+        def __init__(self):
+            super().__init__()
+            self.actions = []
+
+        def get_position_book(self):
+            return [{"symbol": "NIFTY15DEC2625650CE", "quantity": 65, "average_price": 186.95}]
+
+        def get_open_orders(self):
+            return [{
+                "symbol": "NIFTY15DEC2625650CE", "action": "SELL",
+                "quantity": 65, "trigger_price": broker_stop, "orderid": "SL-1",
+            }]
+
+        def cancel_order(self, order_id):
+            self.actions.append(("cancel", order_id))
+            return True
+
+        def place_stop_limit_order(self, *args, **kwargs):
+            self.actions.append(("place", args, kwargs))
+            return "NEW-SL"
+
+    broker = PositionBroker()
+    engine = BaseStrategyEngine(StrategyConfig(), RiskConfig(), broker, EMA21SignalProvider())
+    engine.state.ce.option_symbol = "NIFTY15DEC2625650CE"
+
+    runner._restore_open_positions(engine, broker, datetime(2026, 12, 11).date())
+
+    position = engine.state.ce.position
+    assert broker.actions == []
+    assert position.protective_stop_order_id == "SL-1"
+    assert position.option_stop_level == max(broker_stop, 293.65)
+    assert position.trailing_sl_level == max(broker_stop, 293.65)
+    assert position.breakeven_armed
+    assert position.highest_rr_step == 7.0
+    assert position.option_risk_points == pytest.approx(19.90)
+    assert (position.protective_stop_retry_at is not None) == (broker_stop < 293.65)
+
+
 def test_restore_pending_entry_waits_for_confirmed_fill_price(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
@@ -790,7 +853,9 @@ def test_restore_uncertain_entry_preserves_original_ema21_stop(tmp_path, monkeyp
     assert side_state.position.entry_price == 85.0
     assert side_state.position.option_entry_trigger == 84.80
     assert side_state.position.option_stop_level == 77.75
-    assert broker.cancelled == ["BAD-SL"]
+    assert broker.cancelled == []
+    assert side_state.position.protective_stop_order_id == "BAD-SL"
+    assert side_state.position.protective_stop_retry_at is not None
 
 
 @pytest.mark.parametrize("multi", [False, True])
@@ -851,7 +916,8 @@ def test_tick_poll_wait_subtracts_broker_request_time(monkeypatch, runner_type):
     assert waits == [pytest.approx(0.6)]
 
 
-def test_live_tick_poll_includes_pending_entry_symbol():
+def test_live_tick_poll_includes_pending_entry_symbol(monkeypatch):
+    monkeypatch.setattr(runner, "_now_ist_naive", lambda: datetime(2026, 9, 1, 11, 0))
     class QuoteBroker(ConsoleBroker):
         def __init__(self):
             super().__init__(ltp_fallback=116.5)
@@ -962,6 +1028,7 @@ def test_active_ema21_position_exits_from_live_candle_before_history(monkeypatch
 
 
 def test_live_tick_poll_processes_setup_ticks_without_position_monitoring(monkeypatch):
+    monkeypatch.setattr(runner, "_now_ist_naive", lambda: datetime(2026, 9, 1, 11, 0))
     side_state = SimpleNamespace(
         position=None,
         pending_entry=None,
@@ -1079,6 +1146,7 @@ def test_restore_hd_atm_lock_accepts_a_single_selected_side(monkeypatch, tmp_pat
 
 
 def test_live_tick_poll_keeps_pending_entry_ticks_out_of_active_monitoring(monkeypatch):
+    monkeypatch.setattr(runner, "_now_ist_naive", lambda: datetime(2026, 9, 1, 11, 0))
     side_state = SimpleNamespace(
         position=None,
         pending_entry=SimpleNamespace(option_symbol="NIFTY01SEP2624250PE"),
@@ -1156,3 +1224,175 @@ def test_live_tick_poll_activates_monitoring_after_entry_fill(monkeypatch, tmp_p
     assert engine.state.pe.position.current_price == 116.5
     assert engine.state.pe.pending_entry is None
     assert any("tick monitoring activated" in alert.message for alert in engine.alerts)
+
+ENTRY_SYMBOL = "NIFTY01SEP2624250PE"
+
+
+class PartialEntryBroker(PositionBookBroker):
+    def __init__(self, filled=65):
+        super().__init__([{"symbol": ENTRY_SYMBOL, "quantity": filled}])
+        self.filled = filled
+        self.cancelled = []
+        self.stops = []
+
+    def get_order_status(self, order_id):
+        state = "cancelled" if self.cancelled else "open"
+        return {
+            "order_status": state,
+            "filled_quantity": self.filled,
+            "average_price": 131.0,
+        }
+
+    def cancel_order(self, order_id):
+        self.cancelled.append(order_id)
+        return True
+
+    def get_open_orders(self):
+        return []
+
+    def place_stop_limit_order(self, symbol, side, quantity, trigger_price, limit_price):
+        self.stops.append((symbol, side, quantity, trigger_price))
+        return "SL-1"
+
+
+def _pending_entry_engine(broker, quantity=130):
+    provider = EMA21SignalProvider()
+    engine = BaseStrategyEngine(StrategyConfig(), RiskConfig(), broker, provider)
+    engine.state.pe = provider.create_side_state()
+    engine.state.pe.option_symbol = ENTRY_SYMBOL
+    engine.state.pe.pending_entry = PendingEntry(
+        signal=Signal.BUY_PE,
+        created_at=datetime(2026, 9, 1, 10, 0),
+        option_symbol=ENTRY_SYMBOL,
+        quantity=quantity,
+        option_trigger_level=130.0,
+        option_stop_level=120.0,
+        trigger_candle_high=130.0,
+        trigger_candle_low=120.0,
+        order_id="ENTRY-1",
+    )
+    return engine
+
+
+def test_partial_entry_fill_cancels_remainder_and_protects_filled_units(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, "_now_ist_naive", lambda: datetime(2026, 9, 1, 10, 3))
+    broker = PartialEntryBroker()
+    engine = _pending_entry_engine(broker)
+
+    runner._reconcile_pending_entry_fills([engine], broker, date(2026, 9, 1))
+
+    position = engine.state.pe.position
+    assert broker.cancelled == ["ENTRY-1"]
+    assert position is not None and position.quantity == 65
+    assert engine.state.pe.pending_entry is None
+    assert [stop[:3] for stop in broker.stops] == [(ENTRY_SYMBOL, "SELL", 65)]
+
+
+def test_cancel_request_does_not_clear_entry_that_filled_meanwhile():
+    class RaceBroker(PartialEntryBroker):
+        def get_order_status(self, order_id):
+            return {"order_status": "cancelled", "filled_quantity": 65}
+
+    engine = _pending_entry_engine(RaceBroker())
+    pending = engine.state.pe.pending_entry
+
+    assert engine._cancel_pending_entry_order("PE", pending, datetime(2026, 9, 1, 10, 3)) is False
+    assert any("filled unit" in alert.message for alert in engine.alerts)
+
+
+def test_cancel_request_requires_broker_confirmation():
+    class SlowCancelBroker(PartialEntryBroker):
+        def get_order_status(self, order_id):
+            return {"order_status": "open", "filled_quantity": 0}
+
+    engine = _pending_entry_engine(SlowCancelBroker(filled=0))
+    pending = engine.state.pe.pending_entry
+
+    assert engine._cancel_pending_entry_order("PE", pending, datetime(2026, 9, 1, 10, 3)) is False
+
+    class ConfirmedBroker(PartialEntryBroker):
+        def get_order_status(self, order_id):
+            return {"order_status": "cancelled", "filled_quantity": 0}
+
+    engine = _pending_entry_engine(ConfirmedBroker(filled=0))
+    assert engine._cancel_pending_entry_order(
+        "PE", engine.state.pe.pending_entry, datetime(2026, 9, 1, 10, 3),
+    ) is True
+
+
+def test_risk_breach_exit_is_tracked_until_the_sell_fills(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+
+    class BreachBroker(PositionBookBroker):
+        def __init__(self):
+            super().__init__([{"symbol": ENTRY_SYMBOL, "quantity": 130}])
+            self.exit_state = "open"
+
+        def get_order_status(self, order_id):
+            if order_id == "ENTRY-1":
+                return {"order_status": "complete", "average_price": 155.0}
+            return {"order_status": self.exit_state, "average_price": 154.0}
+
+        def get_open_orders(self):
+            return []
+
+        def place_market_order(self, symbol, side, quantity):
+            return "EXIT-1"
+
+    broker = BreachBroker()
+    engine = _pending_entry_engine(broker)
+    state = engine.state.pe
+    ts = datetime(2026, 9, 1, 10, 3)
+    row = pd.Series({"datetime": ts, "high": 132.0, "low": 128.0, "close": 131.0, "ema21": 120.0})
+
+    engine.try_fill_pending_entry("PE", state, ts, row)
+
+    assert state.pending_entry is None
+    assert state.position is not None and state.position.pending_exit is not None
+    assert state.position.pending_exit.order_id == "EXIT-1"
+
+    broker.positions = []
+    broker.exit_state = "complete"
+    engine._reconcile_exit_order(state, ts)
+
+    assert state.position is None
+    assert any(alert.category == "EXIT" for alert in engine.alerts)
+
+
+def test_reduced_broker_position_resizes_protective_stop():
+    class ReducedBroker(PositionBookBroker):
+        def __init__(self):
+            super().__init__([{"symbol": "NIFTY08SEP2623950CE", "quantity": 65}])
+            self.modified = []
+
+        def get_order_status(self, order_id):
+            return {"order_status": "open"}
+
+        def modify_stop_limit_order(self, order_id, symbol, side, quantity, trigger_price, limit_price):
+            self.modified.append((order_id, quantity))
+            return True
+
+    engine = _engine_with_position()
+    engine.broker = broker = ReducedBroker()
+    position = engine.state.ce.position
+    position.protective_stop_order_id = "SL-OLD"
+
+    runner._clear_positions_missing_from_broker([engine], broker)
+
+    assert position.quantity == 65
+    assert broker.modified == [("SL-OLD", 65)]
+
+
+def test_dry_run_broker_cancel_is_not_blocked_by_missing_order_book_status():
+    class DryRunBroker(PartialEntryBroker):
+        dry_run = True
+
+        def get_order_status(self, order_id):
+            return {}
+
+    engine = _pending_entry_engine(DryRunBroker(filled=0))
+
+    assert engine._cancel_pending_entry_order(
+        "PE", engine.state.pe.pending_entry, datetime(2026, 9, 1, 10, 3),
+    ) is True

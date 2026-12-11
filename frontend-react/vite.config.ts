@@ -4,6 +4,11 @@ import path from 'path'
 import fs from 'fs'
 import type { Connect } from 'vite'
 
+// The browser never sees the API token; the dev server adds it to proxied calls.
+const apiTokenHeaders: Record<string, string> = process.env.DASHBOARD_API_TOKEN
+  ? { 'X-API-Token': process.env.DASHBOARD_API_TOKEN }
+  : {}
+
 const logsDirectory = process.env.LOGS_DIR || path.resolve(__dirname, '../logs')
 const dashboardDataPath = path.join(logsDirectory, 'dashboard_data.json')
 
@@ -113,7 +118,13 @@ export default defineConfig({
         target: 'http://localhost:4000',
         changeOrigin: true,
       },
+      '/api/alerts': {
+        target: 'http://localhost:4000',
+        changeOrigin: true,
+        headers: apiTokenHeaders,
+      },
       '/api': {
+        headers: apiTokenHeaders,
         // Use host.docker.internal to reach services from the host
         // This allows React container to reach strategy_worker service
         target: process.env.API_TARGET || 'http://host.docker.internal:5003',

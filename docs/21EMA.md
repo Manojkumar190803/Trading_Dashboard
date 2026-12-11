@@ -49,6 +49,28 @@ when its stop is hit, when a 3-minute option candle closes below its EMA, or at
 the mandatory 15:10 IST square-off. Stop, milestone, and trailing triggers use
 live option-premium ticks.
 
+Dashboard breakeven and trailing-step settings override these defaults.
+After a restart, recorded local trailing levels and existing broker stops are
+preserved. An unconfirmed broker update is retried and reported as a risk;
+the local level alone does not confirm broker protection.
+
+Live orders are reconciled against the broker, not the order acknowledgement:
+
+- New entries are blocked while the broker position book is unavailable.
+- A part-filled entry keeps the filled units; the unfilled remainder is
+  cancelled and the protective stop is placed for the filled quantity.
+- A cancelled entry is cleared only once the broker confirms it is closed with
+  nothing filled; a fill that raced the cancellation is reconciled instead.
+- If the fill risk exceeds the maximum, the emergency market SELL is tracked
+  until the broker confirms it, and a rejected exit re-places the stop.
+- If the broker quantity falls below the tracked quantity (for example after a
+  manual partial exit), the protective stop is resized to match.
+- A stop that fills at the broker is booked as an exit, so realized P&L and the
+  daily losing-trade cap include it. The cap is counted per instrument.
+- If the broker omits the average fill price, the engine waits 30 seconds and
+  then protects the position using the entry trigger as an estimate and raises
+  a risk alert to verify the fill.
+
 ## 3. Scope and Assumptions
 
 1. All timestamps are interpreted in IST. Candle timestamps represent the
@@ -200,6 +222,7 @@ The strategy shall track one global session state and one setup/position state:
 | Entry or exit fails | Record the failure and reconcile broker state before retrying |
 | Entry cutoff reached before alert | Cancel the setup |
 | Entry order rejected or cancelled | Do not increment the filled-trade count; record the broker reason |
+| Entry partially filled | Cancel the unfilled remainder and protect the filled quantity |
 | Stop order placement fails after fill | Attempt immediate market exit and mark the trade operationally unresolved until broker quantity is zero |
 | WebSocket or live price feed unavailable | Block new entries; retain broker-side protection and use fallback order/position reconciliation for active trades |
 | Process restarts with an open position | Reconcile broker position and stop orders before accepting any new setup |

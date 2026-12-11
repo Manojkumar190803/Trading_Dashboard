@@ -93,16 +93,41 @@ activity.
 ### EMA21 Profit Booking and Trailing Stop
 
 EMA21 uses the filled option entry price and initial stop loss to calculate
-risk (`1R`). For a 2-lot position:
+risk (`1R`). By default, the stop moves to breakeven at `1R` and advances
+by `0.5R` at each subsequent `0.5R` milestone. The dashboard's global
+breakeven and trailing-step settings override these defaults.
 
-- At `1.5R`, the stop loss moves to the entry price (breakeven).
-- At `2.0R`, one lot is booked with a market exit and the remaining lot stays open.
-- After `2.0R`, the remaining lot's stop loss advances by `0.5R` for each additional
-	`0.5R` milestone. The stop can only move in the profitable direction.
+With partial booking enabled, one lot is booked at `2R` by default, leaving
+at least one lot trailing. The local stop and broker-confirmed stop can differ
+when a broker update fails; check risk alerts and the broker order. A restored
+position retains its recorded local trailing level and does not lower an
+existing broker stop. Failed or unavailable LTP responses do not trigger a false
+trailing-stop exit.
 
-For a 1-lot position, no partial booking occurs: the lot remains open after
-`1.5R` and is trailed until the active trailing SL is hit. Failed or unavailable
-LTP responses do not trigger a false trailing-stop exit.
+For live entries, the engine blocks new orders and records a risk alert if the
+broker position book is unavailable. Check broker connectivity before retrying.
+
+Live entry and exit handling is reconciled against the broker rather than the
+order acknowledgement:
+
+- A part-filled entry keeps the filled units: the unfilled remainder is
+  cancelled and the protective SL is placed for the filled quantity only.
+- A cancelled entry is cleared only after the broker confirms the order is
+  closed with nothing filled; otherwise the fill is reconciled first.
+- If a fill exceeds the maximum risk, the emergency market SELL is tracked
+  until the broker confirms it. A rejected exit re-places the protective SL.
+- If the broker position becomes smaller than the tracked quantity (for
+  example after a manual partial exit), the protective SL is resized to match.
+- A stop that fills at the broker is booked through the normal exit path, so
+  realized P&L and the daily losing-trade cap include it.
+- The daily losing-trade limit is counted per instrument.
+- If the broker omits the fill price for a completed EMA21 entry, the engine
+  waits 30 seconds and then protects the position using the entry trigger as an
+  estimate and raises a risk alert to verify it.
+
+The dashboard shows a "Broker data is stale" warning when positions and orders
+have not been re-read from Angel One for five minutes, even if live prices are
+still updating.
 
 For a one-week Angel One historical run using 1-minute closes as the available
 historical approximation of ticks:

@@ -24,13 +24,14 @@ services:
       VITE_APP_TITLE: "Trading Strategy Dashboard"
       VITE_LOGS_DIR: "/logs"
       LOGS_DIR: "/app/logs"
+      DASHBOARD_API_TOKEN: ${DASHBOARD_API_TOKEN:-}
       API_TARGET: http://127.0.0.1:5003
       BACKEND_URL: http://127.0.0.1:5003
       NODE_ENV: development
     ports:
-      - "${DASHBOARD_HOST_PORT:-3005}:3000"
-      - "4000:4000"
-      - "5003:5003"
+      - "${DASHBOARD_BIND_ADDRESS:-127.0.0.1}:${DASHBOARD_HOST_PORT:-3005}:3000"
+      - "${DASHBOARD_BIND_ADDRESS:-127.0.0.1}:4000:4000"
+      - "${DASHBOARD_BIND_ADDRESS:-127.0.0.1}:5003:5003"
     volumes:
       - ./logs:/app/logs
       - ./data:/app/data

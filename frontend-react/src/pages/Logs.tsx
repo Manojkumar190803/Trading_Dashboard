@@ -106,7 +106,7 @@ const Logs: React.FC = () => {
         const strategySuffix = instrument.strategy.toUpperCase() === 'HD' ? '_HD' : ''
         const filename = `atm_lock_${brokerSymbol}${strategySuffix}_${dateKey}.json`
         try {
-          const response = await fetch(`http://localhost:4000/logs/${filename}?t=${Date.now()}`, {
+          const response = await fetch(`/logs/${filename}?t=${Date.now()}`, {
             cache: 'no-store',
           })
           if (response.status === 404) return [instrument.id, null] as const
@@ -199,7 +199,7 @@ const Logs: React.FC = () => {
         ]
         const monitoringRows = (await Promise.all(monitoringFiles.map(async (filename) => {
           const response = await fetch(
-            `http://localhost:4000/logs/${filename}?t=${Date.now()}`,
+            `/logs/${filename}?t=${Date.now()}`,
           )
           if (!response.ok) return []
           const text = await response.text()
@@ -311,7 +311,7 @@ const Logs: React.FC = () => {
         
         const persistedDismissedIds = new Set(dismissedAlertIds)
         try {
-          const resetResponse = await fetch(`http://localhost:4000/api/alerts/reset-status?t=${Date.now()}`)
+          const resetResponse = await fetch(`/api/alerts/reset-status?t=${Date.now()}`)
           if (resetResponse.ok) {
             const resetData = await resetResponse.json()
             for (const id of resetData.dismissedIds || []) persistedDismissedIds.add(id)
@@ -329,8 +329,7 @@ const Logs: React.FC = () => {
         for (const brokerSymbol of brokerSymbols) {
           const instrument = apiInstruments.find((item) => item.brokerSymbol === brokerSymbol)
           if (!instrument) continue
-          // Backend is on host machine localhost:4000, accessible from host browser
-          const alertsFile = `http://localhost:4000/logs/trade_alerts_${brokerSymbol}_${dateStr}.csv?t=${Date.now()}`
+          const alertsFile = `/logs/trade_alerts_${brokerSymbol}_${dateStr}.csv?t=${Date.now()}`
           
           console.log('🔍 Fetching alerts file:', alertsFile)
           
@@ -788,7 +787,7 @@ const Logs: React.FC = () => {
         ...dismissedAlertIds,
         ...alerts.map((alert) => alert.id),
       ]))
-      const response = await fetch('http://localhost:4000/api/alerts/reset', {
+      const response = await fetch('/api/alerts/reset', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

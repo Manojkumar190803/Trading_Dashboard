@@ -1,7 +1,7 @@
 import { useEffect, useCallback, useRef, useState } from 'react'
 import { fetchAndParseCSV, getTodayDateString, watchFile } from '@/utils/files'
 import { parseCSV } from '@/utils/format'
-import { isSnapshotFromToday } from '@/utils/snapshot-freshness'
+import { isBrokerDataStale, isSnapshotFromToday } from '@/utils/snapshot-freshness'
 import { StrategyAlert, Trade, EquityCurvePoint, TestTradingActivity } from '@/types'
 
 /**
@@ -291,15 +291,28 @@ export const useRealAccountData = (
   const [isLoading, setIsLoading] = useState(shouldFetch)
   const [error, setError] = useState<string | null>(null)
   const [lastUpdated, setLastUpdated] = useState<string | null>(null)
+  const [brokerSnapshot, setBrokerSnapshot] = useState<{
+    timestamp?: string | null
+    broker_snapshot_at?: string | null
+  } | null>(null)
+  const [clock, setClock] = useState(() => new Date())
   const hasSuccessfulFetch = useRef(false)
 
+  useEffect(() => {
+    const timer = setInterval(() => setClock(new Date()), 15000)
+    return () => clearInterval(timer)
+  }, [])
+
   const applySnapshot = useCallback((accountData: any) => {
-    const snapshotTime: string | undefined = accountData?.timestamp
+    // Positions and orders are only as fresh as the last full broker read;
+    // websocket ticks also rewrite `timestamp`.
+    const snapshotTime: string | undefined = accountData?.broker_snapshot_at ?? accountData?.timestamp
     if (!isSnapshotFromToday(snapshotTime)) {
       // Yesterday's balance, positions and orders must not look like today's.
       const snapshotDate = snapshotTime ? new Date(snapshotTime) : null
       hasSuccessfulFetch.current = false
       setData(null)
+      setBrokerSnapshot(null)
       setLastUpdated(snapshotDate && !Number.isNaN(snapshotDate.getTime()) ? snapshotDate.toISOString() : null)
       setError(
         snapshotDate && !Number.isNaN(snapshotDate.getTime())
@@ -323,6 +336,10 @@ export const useRealAccountData = (
       engine_status: accountData.engine_status,
     })
     hasSuccessfulFetch.current = true
+    setBrokerSnapshot({
+      timestamp: accountData.timestamp,
+      broker_snapshot_at: accountData.broker_snapshot_at,
+    })
     setLastUpdated(new Date(snapshotTime as string).toISOString())
     setError(null)
     setIsLoading(false)
@@ -368,7 +385,9 @@ export const useRealAccountData = (
     }
   }, [shouldFetch, fetchData, applySnapshot, refreshInterval, subscribeToStream])
 
-  return { data, isLoading, error, lastUpdated, refetch: fetchData }
+  const isStale = data !== null && isBrokerDataStale(brokerSnapshot, clock)
+
+  return { data, isLoading, error, lastUpdated, isStale, refetch: fetchData }
 }
 
 export const useTestTradingActivity = () => {

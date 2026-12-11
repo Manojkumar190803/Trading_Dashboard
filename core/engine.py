@@ -613,6 +613,32 @@ class BaseStrategyEngine:
                 else set(),
             )
         ]
+        if len(protective_orders) > 1:
+            self._record_alert(
+                ts, "RISK",
+                f"{side} protective SL reconciliation blocked: multiple sell orders "
+                f"for {position.option_symbol}; check broker orders immediately",
+            )
+            return
+        if len(protective_orders) == 1:
+            order = protective_orders[0]
+            try:
+                existing_trigger = float(order.get("trigger_price") or order.get("trigger") or 0)
+                existing_quantity = int(float(order.get("quantity") or order.get("qty") or 0))
+            except (TypeError, ValueError, OverflowError):
+                existing_trigger, existing_quantity = 0, 0
+            order_id = str(order.get("orderid") or order.get("order_id") or "")
+            if order_id and math.isfinite(existing_trigger) and existing_trigger > 0:
+                self._adopt_higher_stop(position, existing_trigger)
+                if existing_quantity == position.quantity:
+                    position.protective_stop_order_id = order_id
+                    if existing_trigger + 1e-9 < position.option_stop_level:
+                        position.protective_stop_retry_at = ts
+                    return
+                stop_level = self._round_option_price(position.option_stop_level)
+                limit_level = self._round_option_price(
+                    max(self.cfg.option_tick_size, stop_level - self.cfg.stop_buffer_points)
+                )
         matching_order = next(
             (
                 order for order in protective_orders
@@ -697,6 +723,37 @@ class BaseStrategyEngine:
                 f"manual protection required: {exc}",
             )
 
+    def _adopt_higher_stop(self, position: Position, trigger: float) -> None:
+        if not math.isfinite(trigger) or trigger <= position.option_stop_level:
+            return
+        position.option_stop_level = trigger
+        if trigger >= position.entry_price:
+            position.breakeven_armed = True
+            position.t1_done = True
+            position.highest_rr_step = max(position.highest_rr_step, self.cfg.t1_rr)
+            position.trailing_sl_level = max(position.trailing_sl_level or trigger, trigger)
+
+    def _reconcile_reduced_position(
+        self,
+        side: str,
+        position: Position,
+        broker_quantity: int,
+        ts: datetime,
+    ) -> None:
+        """Shrink local quantity and the protective SELL after the broker position was reduced."""
+        previous_quantity = position.quantity
+        position.quantity = broker_quantity
+        position.protective_stop_retry_at = None
+        self._record_alert(
+            ts, "RISK",
+            f"{side} broker quantity for {position.option_symbol} is {broker_quantity}, "
+            f"below tracked {previous_quantity}; resizing protective SL to match",
+        )
+        if position.protective_stop_order_id:
+            self._refresh_protective_stop(side, position, ts)
+        else:
+            self._place_protective_stop(side, position, ts)
+
     def _refresh_protective_stop(self, side: str, position: Position, ts: datetime) -> None:
         """Modify the existing broker stop after its level or quantity changes."""
         if position.pending_exit is not None:
@@ -727,6 +784,33 @@ class BaseStrategyEngine:
             modified = False
             logger.warning("%s protective SL modify failed for %s: %s", side, order_id, exc)
         if not modified:
+            try:
+                orders = self.broker.get_open_orders()
+            except Exception as exc:
+                orders = None
+                logger.warning("%s protective SL reconciliation failed for %s: %s", side, order_id, exc)
+            for order in orders or []:
+                if (
+                    str(order.get("orderid") or order.get("order_id") or "") != str(order_id)
+                    or str(order.get("symbol") or "") != position.option_symbol
+                    or str(order.get("action") or order.get("side") or "").upper() != "SELL"
+                ):
+                    continue
+                try:
+                    trigger = float(order.get("trigger_price") or order.get("trigger") or 0)
+                    quantity = int(float(order.get("quantity") or order.get("qty") or 0))
+                except (TypeError, ValueError, OverflowError):
+                    break
+                if math.isfinite(trigger) and trigger > stop_level and quantity == position.quantity:
+                    self._adopt_higher_stop(position, trigger)
+                    position.protective_stop_retry_at = None
+                    self._record_alert(
+                        ts, "PROTECTIVE_SL",
+                        f"{side} adopted higher broker SL for {position.option_symbol} "
+                        f"trigger={trigger:.2f} order_id={order_id}",
+                    )
+                    return
+                break
             position.protective_stop_retry_at = ts + timedelta(seconds=15)
             self._record_alert(
                 ts, "RISK",
@@ -953,13 +1037,19 @@ class BaseStrategyEngine:
                     )
                     return
                 if broker_quantity <= 0:
-                    if not (self._is_hd_strategy() and pos.breakeven_armed):
-                        self._record_hard_sl_hit(ts)
+                    sl_price = float(
+                        protective_status.get("average_price") or pos.option_stop_level
+                    )
                     pos.pending_exit = None
                     self._persist_exit_intent(pos)
-                    side_state.position = None
-                    if hasattr(side_state, "setup_active"):
-                        self.signal_provider.reset_after_entry(side_state)
+                    self._complete_position_exit(
+                        side_state,
+                        ts,
+                        pos.quantity,
+                        sl_price,
+                        f"Protective SL {protective_order_id} filled",
+                        is_hard_sl=not (self._is_hd_strategy() and pos.breakeven_armed),
+                    )
                     self._record_alert(
                         ts,
                         "RISK",
@@ -1629,14 +1719,99 @@ class BaseStrategyEngine:
         order_id = getattr(pending, "order_id", None)
         if self.broker.is_replay or not order_id:
             return True
-        if self.broker.cancel_order(order_id):
+        try:
+            accepted = bool(self.broker.cancel_order(order_id))
+        except Exception as exc:
+            logger.warning("%s pending order %s cancellation raised: %s", side, order_id, exc)
+            accepted = False
+        # Dry-run and virtual brokers have no real order book to confirm against.
+        if (
+            not getattr(self.broker, "requires_position_reconciliation", False)
+            or getattr(self.broker, "dry_run", False)
+        ):
+            if accepted:
+                return True
+            self._record_alert(
+                ts,
+                "RISK",
+                f"{side} pending order {order_id} cancellation failed; keeping it tracked",
+            )
+            return False
+
+        # A cancel request can race a fill. Only clear the entry once the
+        # broker confirms the order is closed with nothing filled.
+        try:
+            status = self.broker.get_order_status(order_id)
+        except Exception as exc:
+            logger.warning("%s pending order %s status unavailable: %s", side, order_id, exc)
+            status = {}
+        order_state = self._order_state(status)
+        filled = self._entry_filled_quantity(pending, status)
+        if filled > 0:
+            self._record_alert(
+                ts,
+                "RISK",
+                f"{side} pending order {order_id} has {filled} filled unit(s) "
+                f"(status={order_state or 'unknown'}); keeping it tracked for fill reconciliation",
+            )
+            return False
+        if order_state in self._ORDER_CLOSED_UNFILLED:
             return True
         self._record_alert(
             ts,
             "RISK",
-            f"{side} pending order {order_id} cancellation failed; keeping it tracked",
+            f"{side} pending order {order_id} cancellation "
+            f"{'requested but not confirmed' if accepted else 'failed'} "
+            f"(status={order_state or 'unknown'}); keeping it tracked",
         )
         return False
+
+    _FILL_PRICE_WAIT_SECONDS = 30
+    _ORDER_COMPLETE = frozenset({"complete", "filled", "executed"})
+    _ORDER_CLOSED_UNFILLED = frozenset({"cancelled", "canceled", "rejected", "failed"})
+
+    @staticmethod
+    def _order_state(status: dict) -> str:
+        return str(status.get("order_status") or status.get("status") or "").lower()
+
+    def _entry_filled_quantity(self, pending: PendingEntry, status: dict) -> int:
+        """Units of a BUY entry order that the broker reports as filled."""
+        if self._order_state(status) in self._ORDER_COMPLETE:
+            return pending.quantity
+        try:
+            filled = int(float(status.get("filled_quantity") or 0))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        return max(0, min(filled, pending.quantity))
+
+    def _close_partial_entry(
+        self,
+        side: str,
+        pending: PendingEntry,
+        ts: datetime,
+    ) -> Optional[dict]:
+        """Cancel the unfilled remainder of a part-filled entry; None until confirmed closed."""
+        order_id = pending.order_id or ""
+        try:
+            self.broker.cancel_order(order_id)
+        except Exception as exc:
+            logger.warning("%s partial entry %s remainder cancel raised: %s", side, order_id, exc)
+        try:
+            status = self.broker.get_order_status(order_id)
+        except Exception as exc:
+            logger.warning("%s partial entry %s status unavailable: %s", side, order_id, exc)
+            status = {}
+        order_state = self._order_state(status)
+        if order_state in self._ORDER_COMPLETE or order_state in self._ORDER_CLOSED_UNFILLED:
+            return status
+        self._record_alert(
+            ts,
+            "RISK",
+            f"{side} entry order {order_id} is partially filled "
+            f"({self._entry_filled_quantity(pending, status)}/{pending.quantity}); "
+            "cancelling the remainder, not yet confirmed",
+        )
+        return None
 
     def _cancel_pending_entry_with_reason(
         self,
@@ -1762,6 +1937,9 @@ class BaseStrategyEngine:
                 broker_positions = self.broker.get_position_book()
             except Exception as exc:
                 self._record_alert(ts, "RISK", f"{side} entry blocked: position check failed: {exc}")
+                return
+            if broker_positions is None or not getattr(self.broker, "position_book_available", True):
+                self._record_alert(ts, "RISK", f"{side} entry blocked: position check unavailable")
                 return
             for broker_position in broker_positions:
                 symbol = str(broker_position.get("symbol") or "")
@@ -1996,8 +2174,9 @@ class BaseStrategyEngine:
 
         if self._uses_broker_confirmed_fill() and not self.broker.is_replay:
             status = self.broker.get_order_status(pending.order_id or "")
-            order_status = str(status.get("order_status") or status.get("status") or "").lower()
-            if order_status in {"cancelled", "rejected", "failed"}:
+            order_status = self._order_state(status)
+            filled_quantity = self._entry_filled_quantity(pending, status)
+            if order_status in self._ORDER_CLOSED_UNFILLED and filled_quantity <= 0:
                 self._cancel_pending_entry_with_reason(
                     side,
                     side_state,
@@ -2005,7 +2184,25 @@ class BaseStrategyEngine:
                     f"broker order was {order_status}",
                     order_already_closed=True,
                 )
-            elif order_status in {"complete", "filled", "executed"}:
+            elif order_status in self._ORDER_COMPLETE or filled_quantity > 0:
+                if order_status not in self._ORDER_COMPLETE | self._ORDER_CLOSED_UNFILLED:
+                    # Policy: keep the filled units, cancel the unfilled remainder.
+                    closed_status = self._close_partial_entry(side, pending, ts)
+                    if closed_status is None:
+                        return
+                    status = closed_status
+                    order_status = self._order_state(status)
+                    filled_quantity = self._entry_filled_quantity(pending, status)
+                    if filled_quantity <= 0:
+                        self._cancel_pending_entry_with_reason(
+                            side,
+                            side_state,
+                            ts,
+                            f"broker order was {order_status}",
+                            order_already_closed=True,
+                        )
+                        return
+                quantity = filled_quantity
                 broker_quantity = self._broker_quantity(pending.option_symbol)
                 if broker_quantity == 0:
                     self._record_alert(
@@ -2017,13 +2214,13 @@ class BaseStrategyEngine:
                     side_state.pending_entry = None
                     self.signal_provider.reset_after_entry(side_state)
                     return
-                if broker_quantity is not None and broker_quantity < pending.quantity:
+                if broker_quantity is not None and broker_quantity < quantity:
                     side_state.order_submission_uncertain = True
                     self._record_alert(
                         ts,
                         "RISK",
                         f"{side} entry fill blocked: broker quantity for {pending.option_symbol} "
-                        f"is {broker_quantity}, expected long quantity is {pending.quantity}",
+                        f"is {broker_quantity}, expected long quantity is {quantity}",
                     )
                     return
                 if self._is_ema21_strategy():
@@ -2032,12 +2229,24 @@ class BaseStrategyEngine:
                     except (TypeError, ValueError, OverflowError):
                         option_ltp = 0.0
                     if not math.isfinite(option_ltp) or option_ltp <= 0:
+                        if pending.fill_price_missing_since is None:
+                            pending.fill_price_missing_since = ts
+                            self._record_alert(
+                                ts, "RISK",
+                                f"{side} entry fill price unavailable for {pending.option_symbol}; "
+                                f"waiting up to {self._FILL_PRICE_WAIT_SECONDS}s for the broker average",
+                            )
+                            return
+                        if (ts - pending.fill_price_missing_since).total_seconds() < self._FILL_PRICE_WAIT_SECONDS:
+                            return
+                        # The filled units must not stay unprotected indefinitely, so
+                        # estimate the fill from the entry trigger and flag it.
+                        option_ltp = float(pending.option_trigger_level)
                         self._record_alert(
                             ts, "RISK",
-                            f"{side} entry fill price unavailable for {pending.option_symbol}; "
-                            "check broker order immediately",
+                            f"{side} entry fill price still unavailable for {pending.option_symbol}; "
+                            f"using trigger {option_ltp:.2f} as an estimate - verify the broker fill",
                         )
-                        return
                 else:
                     option_ltp = float(
                         status.get("average_price") or status.get("price") or pending.option_trigger_level
@@ -2051,10 +2260,10 @@ class BaseStrategyEngine:
                         f"{self.cfg.max_option_risk_points:.2f}; exiting {pending.option_symbol}",
                     )
                     try:
-                        self.broker.place_market_order(
+                        exit_order_id = self.broker.place_market_order(
                             pending.option_symbol,
                             OrderSide.SELL,
-                            pending.quantity,
+                            quantity,
                         )
                     except Exception as exc:
                         self._record_alert(
@@ -2064,23 +2273,50 @@ class BaseStrategyEngine:
                         )
                         side_state.order_submission_uncertain = True
                         return
+                    # Track the emergency exit until the broker confirms it, so a
+                    # delayed, rejected or part-filled SELL is never forgotten.
+                    breach_position = Position(
+                        option_symbol=pending.option_symbol,
+                        option_type=side,
+                        quantity=quantity,
+                        initial_quantity=quantity,
+                        entry_price=option_ltp,
+                        entry_time=ts,
+                        option_stop_level=pending.option_stop_level,
+                        option_entry_trigger=pending.option_trigger_level,
+                        option_risk_points=actual_risk,
+                        progress_status="Risk-breach exit pending broker fill confirmation",
+                    )
+                    breach_position.pending_exit = PendingExit(
+                        exit_order_id,
+                        quantity,
+                        f"Fill risk {actual_risk:.2f} exceeded limit",
+                        False,
+                        option_ltp,
+                    )
+                    side_state.position = breach_position
+                    self._persist_exit_intent(breach_position)
                     side_state.pending_entry = None
                     self.signal_provider.reset_after_entry(side_state)
+                    self._reconcile_exit_order(side_state, ts)
                     return
                 side_state.position = Position(
                     option_symbol=pending.option_symbol,
                     option_type=side,
-                    quantity=pending.quantity,
-                    initial_quantity=pending.quantity,
+                    quantity=quantity,
+                    initial_quantity=quantity,
                     entry_price=option_ltp,
                     entry_time=ts,
                     option_stop_level=pending.option_stop_level,
                     option_entry_trigger=pending.option_trigger_level,
-                    option_risk_points=(
-                        actual_risk if self._is_hd_strategy()
-                        else abs(pending.option_trigger_level - pending.option_stop_level)
-                    ),
+                    option_risk_points=actual_risk,
                 )
+                if actual_risk <= 0:
+                    self._record_alert(
+                        ts, "RISK",
+                        f"{side} fill price is at or below the initial SL for {pending.option_symbol}; "
+                        "RR trailing unavailable, check broker position immediately",
+                    )
                 self._place_protective_stop(side, side_state.position, ts)
                 side_state.pending_entry = None
                 self.total_entries += 1
@@ -2088,9 +2324,9 @@ class BaseStrategyEngine:
                 self._record_alert(
                     ts, "ENTRY",
                     f"Entered {side} {pending.option_symbol} @ {option_ltp:.2f}, "
-                    f"qty={pending.quantity}, trigger={pending.option_trigger_level:.2f}, "
+                    f"qty={quantity}, trigger={pending.option_trigger_level:.2f}, "
                     f"SL={pending.option_stop_level:.2f}, "
-                    f"option_risk={abs(pending.option_trigger_level - pending.option_stop_level):.2f}"
+                    f"option_risk={actual_risk:.2f}"
                     + (
                         f", order_id={pending.order_id}"
                         if self._is_hd_strategy() and pending.order_id
@@ -2162,6 +2398,8 @@ class BaseStrategyEngine:
             )
             return
 
+        if self._uses_broker_confirmed_fill():
+            risk_points = option_ltp - pending.option_stop_level
         side_state.position = Position(
             option_symbol=option_symbol,
             option_type=side,
@@ -2295,12 +2533,13 @@ class BaseStrategyEngine:
             pos.highest_rr_step = self.cfg.t1_rr
             pos.next_target_rr = self.cfg.t2_rr
             pos.progress_status = f"{self.cfg.t1_rr:.1f}R reached - looking for {self.cfg.t2_rr:.1f}R"
-            if rr < self.cfg.t2_rr:
+            target_rr, partial_quantity = self._partial_booking_plan(pos)
+            if not (self.cfg.partial_booking_enabled and partial_quantity > 0 and rr >= target_rr):
                 self._refresh_protective_stop(pos.option_type, pos, self.last_processed_candle_time or pos.entry_time)
             self._record_alert(
                 self.last_processed_candle_time or pos.entry_time,
                 "TARGET",
-                f"{pos.option_type} {self.cfg.t1_rr:.1f} RR hit — local SL moved to entry (breakeven)",
+                f"{pos.option_type} {self.cfg.t1_rr} RR hit — local SL={pos.option_stop_level:.2f}",
             )
 
         self._manage_partial_booking(
@@ -2324,8 +2563,11 @@ class BaseStrategyEngine:
         # Step-trailing: at 1.5R protect 0.5R, then advance by 0.5R.
         if pos.breakeven_armed and ir > 0:
             step = max(self.cfg.trailing_step_rr, 0.01)
-            current_step = int(rr / step) * step  # floor to the configured step
-            if current_step > pos.highest_rr_step:
+            current_step = (
+                self.cfg.t1_rr + int((rr - self.cfg.t1_rr + 1e-9) / step) * step
+                if self._is_ema21_strategy() else int(rr / step) * step
+            )
+            if current_step >= pos.highest_rr_step:
                 trail_offset = self.cfg.t1_rr if self._is_ema21_strategy() else 1.5
                 new_sl = pos.entry_price + (current_step - trail_offset) * ir
                 if pos.trailing_sl_level is None or new_sl > pos.trailing_sl_level:
@@ -2333,6 +2575,7 @@ class BaseStrategyEngine:
                     pos.option_stop_level = new_sl
                     pos.highest_rr_step = current_step
                     self._refresh_protective_stop(pos.option_type, pos, self.last_processed_candle_time or pos.entry_time)
+                    new_sl = pos.option_stop_level
                     pos.next_target_rr = current_step + step
                     next_booking_rr, next_partial_quantity = self._partial_booking_plan(pos)
                     if self.cfg.partial_booking_enabled and next_partial_quantity <= 0:
@@ -2348,7 +2591,7 @@ class BaseStrategyEngine:
                     self._record_alert(
                         self.last_processed_candle_time or pos.entry_time,
                         "TSL",
-                        f"{pos.option_type} {current_step:.1f} RR — local TSL raised to {new_sl:.2f}",
+                        f"{pos.option_type} {current_step} RR — local TSL raised to {new_sl:.2f}",
                     )
 
     def _advance_hd_trailing(
@@ -2534,8 +2777,6 @@ class BaseStrategyEngine:
         self.last_processed_candle_time = ts
         pos.current_price = float(ltp)
         ir = pos.option_risk_points
-        if ir <= 0:
-            return
 
         # Hard SL check.
         if ltp <= pos.option_stop_level:
@@ -2549,6 +2790,9 @@ class BaseStrategyEngine:
                 ),
                 is_hard_sl=not trailing_hit,
             )
+            return
+
+        if ir <= 0:
             return
 
         if pos.protective_stop_retry_at is not None and ts >= pos.protective_stop_retry_at:
@@ -2568,13 +2812,16 @@ class BaseStrategyEngine:
             pos.highest_rr_step = self.cfg.t1_rr
             pos.next_target_rr = self.cfg.t2_rr
             pos.progress_status = f"{self.cfg.t1_rr:.1f}R reached - looking for {self.cfg.t2_rr:.1f}R"
-            if rr < self.cfg.t2_rr:
+            target_rr, partial_quantity = self._partial_booking_plan(pos)
+            if not (self.cfg.partial_booking_enabled and partial_quantity > 0 and rr >= target_rr):
                 self._refresh_protective_stop(pos.option_type, pos, ts)
-                self._record_alert(
-                    ts,
-                    "TSL",
-                    f"{pos.option_type} {self.cfg.t1_rr:.1f} RR (tick) — local SL to entry",
-                )
+            self._record_alert(
+                ts,
+                "TSL",
+                f"{pos.option_type} {self.cfg.t1_rr} RR (tick) — local SL to entry"
+                if pos.option_stop_level == pos.entry_price
+                else f"{pos.option_type} {self.cfg.t1_rr} RR (tick) — local TSL={pos.option_stop_level:.2f}",
+            )
 
         self._manage_partial_booking(side_state, rr, ts, "tick")
         pos = side_state.position
@@ -2588,8 +2835,11 @@ class BaseStrategyEngine:
         # Step-trailing: at 1.5R protect 0.5R, then advance by 0.5R.
         if pos.breakeven_armed and ir > 0:
             step = max(self.cfg.trailing_step_rr, 0.01)
-            current_step = int(rr / step) * step
-            if current_step > pos.highest_rr_step:
+            current_step = (
+                self.cfg.t1_rr + int((rr - self.cfg.t1_rr + 1e-9) / step) * step
+                if self._is_ema21_strategy() else int(rr / step) * step
+            )
+            if current_step >= pos.highest_rr_step:
                 trail_offset = self.cfg.t1_rr if self._is_ema21_strategy() else 1.5
                 new_sl = pos.entry_price + (current_step - trail_offset) * ir
                 if pos.trailing_sl_level is None or new_sl > pos.trailing_sl_level:
@@ -2597,6 +2847,7 @@ class BaseStrategyEngine:
                     pos.option_stop_level = new_sl
                     pos.highest_rr_step = current_step
                     self._refresh_protective_stop(pos.option_type, pos, ts)
+                    new_sl = pos.option_stop_level
                     pos.next_target_rr = current_step + step
                     next_booking_rr, next_partial_quantity = self._partial_booking_plan(pos)
                     if self.cfg.partial_booking_enabled and next_partial_quantity <= 0:
@@ -2609,7 +2860,7 @@ class BaseStrategyEngine:
                         f"{current_step:.1f}R reached - local SL shifted to {new_sl:.2f}; "
                         f"{trailing_status}"
                     )
-                    self._record_alert(ts, "TSL", f"{pos.option_type} {current_step:.1f} RR (tick) — local TSL={new_sl:.2f}")
+                    self._record_alert(ts, "TSL", f"{pos.option_type} {current_step} RR (tick) — local TSL={new_sl:.2f}")
 
         # Check trailing stop on this tick.
         if pos.breakeven_armed:

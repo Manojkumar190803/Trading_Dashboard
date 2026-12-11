@@ -8,6 +8,7 @@ import {
   Badge,
   MetricCard,
 } from '@/components/UI'
+import BrokerDataStaleBanner from '@/components/BrokerDataStaleBanner'
 import ExecutionModeBadge from '@/components/ExecutionModeBadge'
 import { useCurrentTime, useRealAccountData, useTestTradingActivity } from '@/hooks'
 import { formatCurrency, formatTime } from '@/utils/format'
@@ -15,7 +16,7 @@ import { exportExecutionLogCSV, exportOrdersCSV } from '@/utils/csv-export'
 import { clsx } from 'clsx'
 
 const Orderbook: React.FC = () => {
-  const { data: accountData, isLoading: dataLoading, lastUpdated } = useRealAccountData(true, {
+  const { data: accountData, isLoading: dataLoading, lastUpdated, isStale } = useRealAccountData(true, {
     refreshInterval: 60000,
     subscribeToStream: false,
   })
@@ -160,6 +161,8 @@ const Orderbook: React.FC = () => {
           </time>
         </p>
       </div>
+
+      <BrokerDataStaleBanner isStale={isStale} lastUpdated={lastUpdated} />
 
       {/* Order Status Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">

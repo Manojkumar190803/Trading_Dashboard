@@ -142,8 +142,12 @@ class DashboardDataProvider:
         """Fetch account summary with balance, P&L, positions, and orders."""
         try:
             positions = self._fetch_positions()
+            captured_at = datetime.now().isoformat()
             data = {
-                "timestamp": datetime.now().isoformat(),
+                "timestamp": captured_at,
+                # Only a full broker refresh updates this; websocket price ticks
+                # rewrite "timestamp" but must not make positions/orders look fresh.
+                "broker_snapshot_at": captured_at,
                 "mode": "live",
                 "positions": positions,
                 "orders": self._fetch_orders(),

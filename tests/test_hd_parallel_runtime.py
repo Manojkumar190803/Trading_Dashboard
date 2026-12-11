@@ -49,6 +49,22 @@ def test_hd_daemon_reads_dashboard_api_and_global_trailing_config(monkeypatch, t
     assert config["trailingStopsConfig"] == {"breakEvenRR": 1.5, "trailStepRR": 0.75}
 
 
+def test_ema21_receives_dashboard_trailing_settings(monkeypatch):
+    import run_strategy
+
+    environment = strategy_daemon._strategy_environment(
+        {"strategy": "EMA21"}, {"breakEvenRR": 1.25, "trailStepRR": 0.75}
+    )
+    monkeypatch.setenv("EMA21_BREAKEVEN_RR", environment["EMA21_BREAKEVEN_RR"])
+    monkeypatch.setenv("EMA21_TRAILING_STEP_RR", environment["EMA21_TRAILING_STEP_RR"])
+    cfg = StrategyConfig()
+
+    run_strategy._apply_ema21_policy(cfg, "NIFTY")
+
+    assert cfg.t1_rr == 1.25
+    assert cfg.trailing_step_rr == 0.75
+
+
 def test_hd_daemon_does_not_treat_api_failure_as_empty_instrument_list(monkeypatch):
     monkeypatch.setenv("STRATEGY_DASHBOARD_API_URL", "http://dashboard/api/instruments")
     monkeypatch.setattr(

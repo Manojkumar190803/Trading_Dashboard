@@ -258,6 +258,10 @@ def _strategy_environment(
                 20 if max_initial_risk is None else max_initial_risk
             ),
         })
+        if trailing.get('breakEvenRR') is not None:
+            environment['EMA21_BREAKEVEN_RR'] = str(trailing['breakEvenRR'])
+        if trailing.get('trailStepRR') is not None:
+            environment['EMA21_TRAILING_STEP_RR'] = str(trailing['trailStepRR'])
         return environment
 
     if strategy_key != 'HD':

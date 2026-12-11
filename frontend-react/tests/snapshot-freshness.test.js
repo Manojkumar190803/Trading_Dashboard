@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { isSnapshotFromToday } from '../src/utils/snapshot-freshness.js'
+import { isBrokerDataStale, isSnapshotFromToday } from '../src/utils/snapshot-freshness.js'
 
 const now = new Date(2026, 11, 10, 14, 30)
 
@@ -23,4 +23,23 @@ test('rejects missing or unreadable timestamps', () => {
 
 test('uses the current time when none is given', () => {
   assert.equal(isSnapshotFromToday(new Date().toISOString()), true)
+})
+
+test('flags positions and orders that were not re-read from the broker recently', () => {
+  const afternoon = new Date(2026, 11, 10, 14, 0)
+  // A websocket tick refreshed `timestamp`, but the broker data is 09:00.
+  const tickRefreshed = {
+    timestamp: '2026-12-10T13:59:55',
+    broker_snapshot_at: '2026-12-10T09:00:00',
+  }
+  assert.equal(isBrokerDataStale(tickRefreshed, afternoon), true)
+  assert.equal(isBrokerDataStale({ broker_snapshot_at: '2026-12-10T13:58:00' }, afternoon), false)
+})
+
+test('falls back to the snapshot timestamp and treats unreadable times as stale', () => {
+  const afternoon = new Date(2026, 11, 10, 14, 0)
+  assert.equal(isBrokerDataStale({ timestamp: '2026-12-10T13:59:00' }, afternoon), false)
+  assert.equal(isBrokerDataStale({ timestamp: '2026-12-10T09:00:00' }, afternoon), true)
+  assert.equal(isBrokerDataStale({}, afternoon), true)
+  assert.equal(isBrokerDataStale(null, afternoon), true)
 })

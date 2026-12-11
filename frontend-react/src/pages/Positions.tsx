@@ -8,6 +8,7 @@ import {
   Badge,
   MetricCard,
 } from '@/components/UI'
+import BrokerDataStaleBanner from '@/components/BrokerDataStaleBanner'
 import ExecutionModeBadge from '@/components/ExecutionModeBadge'
 import { useCurrentTime, useRealAccountData, useTestTradingActivity } from '@/hooks'
 import { formatCurrency, formatPercent, getValueColor } from '@/utils/format'
@@ -205,7 +206,7 @@ const LiveTickCard = memo(
 LiveTickCard.displayName = 'LiveTickCard'
 
 const Positions: React.FC = () => {
-  const { data: accountData, isLoading: dataLoading, lastUpdated } = useRealAccountData(true, {
+  const { data: accountData, isLoading: dataLoading, lastUpdated, isStale } = useRealAccountData(true, {
     refreshInterval: 5000,
     subscribeToStream: true,
   })
@@ -369,6 +370,8 @@ const Positions: React.FC = () => {
           Positions & Trades
         </SectionTitle>
       </div>
+
+      <BrokerDataStaleBanner isStale={isStale} lastUpdated={lastUpdated} />
 
       {/* Metrics Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">

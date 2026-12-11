@@ -203,3 +203,29 @@ def test_one_off_export_writes_a_snapshot(monkeypatch, tmp_path, synced):
 
     assert dashboard.export_dashboard_data() == {"dashboard_data": str(target)}
     assert json.loads(target.read_text())["account"]["available_balance"] == 7
+
+
+def test_price_tick_does_not_refresh_the_broker_snapshot_time(tmp_path):
+    provider = DashboardDataProvider(FakeAngelClient())
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps({
+        "timestamp": "2026-11-20T09:00:00",
+        "broker_snapshot_at": "2026-11-20T09:00:00",
+        "positions": [{"symbol": "S", "exchange": "NFO", "quantity": 5, "ltp": 1, "pnl": 0}],
+    }))
+
+    assert provider.write_position_tick("S", 9.0, str(path), exchange="NFO") is True
+
+    snapshot = json.loads(path.read_text())
+    assert snapshot["broker_snapshot_at"] == "2026-11-20T09:00:00"
+    assert snapshot["timestamp"] != "2026-11-20T09:00:00"
+
+
+def test_full_refresh_records_the_broker_snapshot_time(tmp_path, synced):
+    provider = DashboardDataProvider(FakeAngelClient(funds={"availablecash": "1"}))
+    path = tmp_path / "snapshot.json"
+
+    provider.write_dashboard_json(str(path))
+
+    snapshot = json.loads(path.read_text())
+    assert snapshot["broker_snapshot_at"] == snapshot["timestamp"]

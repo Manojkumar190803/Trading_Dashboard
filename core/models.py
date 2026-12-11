@@ -126,6 +126,7 @@ class PendingEntry:
     trigger_candle_high: float
     trigger_candle_low: float
     order_id: Optional[str] = None
+    fill_price_missing_since: Optional[datetime] = None
 
 
 @dataclass

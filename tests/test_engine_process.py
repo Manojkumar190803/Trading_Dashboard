@@ -353,6 +353,120 @@ def test_unconfirmed_stop_is_retried_without_a_new_milestone():
     assert position.protective_stop_retry_at is None
 
 
+def test_manual_higher_broker_stop_is_adopted_after_rejected_update():
+    class ManualStopBroker(FailedModifyBroker):
+        def get_open_orders(self):
+            return [{
+                "orderid": "OPEN-SL-1",
+                "symbol": "NIFTY08AUG2625000CE",
+                "action": "SELL",
+                "quantity": 130,
+                "trigger_price": 120.0,
+            }]
+
+    engine = BaseStrategyEngine(
+        StrategyConfig(), RiskConfig(), ManualStopBroker(), EMA21StubSignalProvider()
+    )
+    _attach_position(engine)
+    position = engine.state.ce.position
+    position.protective_stop_order_id = "OPEN-SL-1"
+    position.option_stop_level = 110.0
+    position.trailing_sl_level = 110.0
+
+    engine._refresh_protective_stop("CE", position, datetime(2026, 8, 8, 10, 3))
+
+    assert position.option_stop_level == 120.0
+    assert position.trailing_sl_level == 120.0
+    assert position.protective_stop_retry_at is None
+    assert any("adopted higher broker SL" in alert.message for alert in engine.alerts)
+
+
+def test_ema21_fractional_breakeven_anchors_subsequent_trailing_steps():
+    engine = BaseStrategyEngine(
+        StrategyConfig(t1_rr=1.25, trailing_step_rr=0.5, partial_booking_enabled=False),
+        RiskConfig(), RecordingBroker(), EMA21StubSignalProvider(),
+    )
+    _attach_position(engine)
+    engine.state.ce.position.protective_stop_order_id = "OPEN-SL-1"
+    ts = datetime(2026, 8, 8, 10, 3)
+
+    engine.process_tick("CE", 112.5, ts)
+    assert engine.state.ce.position.option_stop_level == 100.0
+    engine.process_tick("CE", 115.0, ts + timedelta(seconds=1))
+    assert engine.state.ce.position.option_stop_level == 100.0
+    engine.process_tick("CE", 117.5, ts + timedelta(seconds=2))
+    assert engine.state.ce.position.option_stop_level == 105.0
+    assert any("1.75 RR" in alert.message for alert in engine.alerts)
+
+
+def test_breakeven_updates_broker_when_partial_booking_disabled():
+    broker = RecordingBroker()
+    engine = BaseStrategyEngine(
+        StrategyConfig(t1_rr=2.5, t2_rr=2.0, partial_booking_enabled=False),
+        RiskConfig(), broker, EMA21StubSignalProvider(),
+    )
+    _attach_position(engine)
+    engine.state.ce.position.protective_stop_order_id = "OPEN-SL-1"
+
+    engine.process_tick("CE", 125.0, datetime(2026, 8, 8, 10, 3))
+
+    assert broker.modified_stop_orders[0][4] == 100.0
+    assert engine.state.ce.position.option_stop_level == 100.0
+
+
+def test_restored_milestone_advances_if_corrected_risk_raises_stop():
+    broker = RecordingBroker()
+    engine = BaseStrategyEngine(
+        StrategyConfig(t1_rr=1.5, partial_booking_enabled=False),
+        RiskConfig(), broker, EMA21StubSignalProvider(),
+    )
+    _attach_position(engine)
+    position = engine.state.ce.position
+    position.entry_price = 186.95
+    position.option_stop_level = 293.65
+    position.trailing_sl_level = 293.65
+    position.option_risk_points = 19.90
+    position.breakeven_armed = position.t1_done = True
+    position.highest_rr_step = 7.0
+    position.protective_stop_order_id = "OPEN-SL-1"
+
+    engine.process_tick("CE", 326.25, datetime(2026, 8, 8, 10, 3))
+
+    assert position.option_stop_level == pytest.approx(296.40)
+    assert broker.modified_stop_orders[-1][4] == pytest.approx(296.40)
+
+
+def test_invalid_rr_risk_does_not_skip_stop_exit():
+    engine = BaseStrategyEngine(
+        StrategyConfig(), RiskConfig(), ConsoleBroker(ltp_fallback=89.0),
+        EMA21StubSignalProvider(),
+    )
+    _attach_position(engine)
+    engine.state.ce.position.option_risk_points = 0.0
+
+    engine.process_tick("CE", 89.0, datetime(2026, 8, 8, 10, 3))
+
+    assert engine.state.ce.position is None
+
+
+def test_place_adopts_higher_stop_without_cancelling_it():
+    broker = ExistingStopBroker()
+    broker.open_orders[0]["trigger_price"] = 110.0
+    engine = BaseStrategyEngine(StrategyConfig(), RiskConfig(), broker, EMA21StubSignalProvider())
+    position = Position(
+        option_symbol="NIFTY01SEP2624250PE", option_type="PE", quantity=130,
+        initial_quantity=130, entry_price=100.0, entry_time=datetime(2026, 8, 27, 12, 6),
+        option_stop_level=90.0, option_entry_trigger=100.0, option_risk_points=10.0,
+    )
+
+    engine._place_protective_stop("PE", position, position.entry_time)
+
+    assert broker.cancelled_orders == []
+    assert broker.stop_orders == []
+    assert position.protective_stop_order_id == "EXISTING-SL"
+    assert position.option_stop_level == position.trailing_sl_level == 110.0
+
+
 def test_trailing_status_reports_next_target_after_partial_booking():
     broker = RecordingBroker()
     engine = BaseStrategyEngine(
@@ -402,7 +516,7 @@ def test_protective_stop_waits_when_cancelled_order_is_still_open():
     position = Position(
         option_symbol="NIFTY01SEP2624250PE",
         option_type="PE",
-        quantity=130,
+        quantity=65,
         initial_quantity=130,
         entry_price=94.05,
         entry_time=datetime(2026, 8, 27, 12, 6),
@@ -1147,6 +1261,34 @@ def test_strategy_daemon_exports_test_mode_identity():
     assert environment["INSTRUMENT_EXECUTION_MODE"] == "TEST"
     assert environment["INSTRUMENT_ID"] == "17"
     assert environment["INSTRUMENT_NAME"] == "NIFTY Test"
+
+
+def test_strategy_daemon_keeps_daily_loss_state_per_instrument():
+    live_nifty = strategy_daemon._strategy_environment({
+        "id": 10,
+        "strategy": "21EMA",
+        "brokerSymbol": "NIFTY",
+        "executionMode": "LIVE",
+    })
+    live_banknifty = strategy_daemon._strategy_environment({
+        "id": 11,
+        "strategy": "EMA21",
+        "brokerSymbol": "BANKNIFTY",
+        "executionMode": "LIVE",
+    })
+    test_nifty = strategy_daemon._strategy_environment({
+        "id": 12,
+        "strategy": "EMA21",
+        "brokerSymbol": "NIFTY",
+        "executionMode": "TEST",
+    })
+
+    paths = {
+        live_nifty["DAILY_LOSS_STATE_FILE"],
+        live_banknifty["DAILY_LOSS_STATE_FILE"],
+        test_nifty["DAILY_LOSS_STATE_FILE"],
+    }
+    assert len(paths) == 3
 
 
 def test_execution_mode_change_restarts_only_the_instrument():
@@ -2163,6 +2305,53 @@ def test_hd_entry_order_uses_dashboard_risk_and_lot_settings():
     assert rejected_state.pending_entry is None
 
 
+@pytest.mark.parametrize(
+    ("available", "positions", "expect_order", "alert"),
+    [
+        (False, [], False, "position check unavailable"),
+        (True, [], True, None),
+        (True, [{"symbol": "NIFTY-CE", "quantity": 65}], False, "broker position already exists"),
+    ],
+)
+def test_entry_requires_available_position_book(
+    monkeypatch, tmp_path, available, positions, expect_order, alert
+):
+    monkeypatch.chdir(tmp_path)
+    broker = RecordingBroker()
+    broker.position_book_available = available
+    broker.get_position_book = lambda: positions
+    engine = BaseStrategyEngine(
+        cfg=StrategyConfig(option_lot_size=65, full_size_lots=2, max_option_risk_points=12.0),
+        risk=RiskConfig(),
+        broker=broker,
+        signal_provider=HDSignalProvider(),
+    )
+    engine.reset_for_new_day(date(2026, 8, 8))
+    side_state = engine.state.ce
+    side_state.option_symbol = "NIFTY-CE"
+    side_state.alert_ready = True
+    side_state.alert_candle_low = 100.0
+    row = pd.Series({
+        "datetime": datetime(2026, 8, 8, 10, 0),
+        "open": 105.0,
+        "high": 110.0,
+        "low": 100.0,
+        "close": 109.5,
+    })
+
+    engine.place_pending_entry("CE", side_state, row["datetime"], row)
+
+    assert bool(broker.stop_orders) is expect_order
+    assert (side_state.pending_entry is not None) is expect_order
+    if alert:
+        assert any(alert in item.message for item in engine.alerts)
+    if not available:
+        broker.position_book_available = True
+        engine.place_pending_entry("CE", side_state, row["datetime"], row)
+        assert len(broker.stop_orders) == 1
+        assert side_state.pending_entry is not None
+
+
 def test_hd_dashboard_monitoring_start_change_restarts_instrument():
     instrument = {
         "strategy": "HD",
@@ -2230,6 +2419,45 @@ def test_ema21_pending_fill_waits_for_order_average():
     assert side_state.pending_entry is not None
     assert broker.stop_orders == []
     assert any("entry fill price unavailable" in alert.message for alert in engine.alerts)
+
+    engine.try_fill_pending_entry(
+        "CE", side_state, datetime(2026, 8, 8, 10, 4),
+        _row(datetime(2026, 8, 8, 10, 4), high=116.0, low=110.0),
+    )
+
+    assert side_state.position is not None
+    assert side_state.position.entry_price == 116.0
+    assert len(broker.stop_orders) == 1
+    assert any("using trigger" in alert.message for alert in engine.alerts)
+
+
+def test_ema21_broker_fill_uses_actual_risk_for_trailing():
+    class FilledBroker(RecordingBroker):
+        requires_position_reconciliation = True
+
+        def get_order_status(self, order_id):
+            return {"order_status": "complete", "average_price": 102.0}
+
+        def get_position_book(self):
+            return [{"symbol": "NIFTY-CE", "quantity": 65}]
+
+    engine = BaseStrategyEngine(StrategyConfig(), RiskConfig(), FilledBroker(), EMA21StubSignalProvider())
+    side = engine.state.ce
+    side.option_symbol = "NIFTY-CE"
+    side.pending_entry = PendingEntry(
+        signal=Signal.BUY_CE, created_at=datetime(2026, 8, 8, 10, 0),
+        option_symbol="NIFTY-CE", quantity=65, option_trigger_level=101.0,
+        option_stop_level=90.0, trigger_candle_high=101.0,
+        trigger_candle_low=95.0, order_id="ENTRY-1",
+    )
+
+    engine.try_fill_pending_entry(
+        "CE", side, datetime(2026, 8, 8, 10, 3),
+        _row(datetime(2026, 8, 8, 10, 3), high=102, low=100),
+    )
+
+    assert side.position.option_risk_points == 12.0
+    assert any("option_risk=12.00" in alert.message for alert in engine.alerts)
 
 
 def test_hd_broker_fill_sets_actual_entry_and_initial_risk():

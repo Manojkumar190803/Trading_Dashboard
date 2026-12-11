@@ -12,7 +12,9 @@ behavior is specified separately in [`docs/`](docs/).
 
 The React/Vite frontend listens on port `3000` inside the container and is
 published on host port `3005` by default (`DASHBOARD_HOST_PORT` overrides it),
-so open <http://localhost:3005>. It calls the Flask API
+so open <http://localhost:3005>. All three ports (`3005`, `4000`, `5003`) are
+published on `127.0.0.1` only; see [DOCKER.md](DOCKER.md) for
+`DASHBOARD_BIND_ADDRESS` and `DASHBOARD_API_TOKEN`. It calls the Flask API
 (port `5003`) for database-backed instrument and analytics data. Express
 (port `4000`) serves selected files, reset operations, and the dashboard
 snapshot stream. PostgreSQL stores instrument configuration; the account
@@ -215,11 +217,20 @@ guarantee that the underlying broker data is fresh.
 The pages show **today's** activity only.
 
 - **Account snapshot.** Home, Positions, Orderbook and Analytics ignore a
-  `dashboard_data.json` whose `timestamp` is not today. The page shows the
+  `dashboard_data.json` whose `broker_snapshot_at` (or, in older files,
+  `timestamp`) is not today. The page shows the
   Engine as `Unavailable` with the snapshot's date instead of yesterday's
   balance, positions, orders and P&L. This usually means the exporter cannot
   log in to Angel One (missing or wrong `ANGEL_*` values); see
   [DOCKER.md](DOCKER.md#angel-one-setup).
+- **Stale broker data.** `broker_snapshot_at` changes only when the exporter
+  re-reads positions and orders from Angel One; live price ticks update
+  `timestamp` but not this field. When `broker_snapshot_at` is more than five
+  minutes old, Home, Positions and Orderbook show a red "Broker data is stale"
+  banner, because prices may still move while position, order and stop-loss
+  details are outdated. Verify with the broker. A running container does not
+  guarantee the broker connection works; check the exporter log for HTTP 403 or
+  login errors.
 - **Test activity.** `/api/test-trading` returns only orders, trades and
   positions dated today (IST). When a Test ledger starts, any virtual order
   still open, and any virtual position still held, from an earlier day is

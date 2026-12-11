@@ -3,6 +3,7 @@ import clsx from 'clsx'
 import {
   MetricCard,
 } from '@/components/UI'
+import BrokerDataStaleBanner from '@/components/BrokerDataStaleBanner'
 import ExecutionModeBadge from '@/components/ExecutionModeBadge'
 import { useRealAccountData, useTestTradingActivity } from '@/hooks'
 import {
@@ -41,7 +42,7 @@ const getBrokerDisplayName = (brokerName: unknown): string => {
 }
 
 const Dashboard: React.FC = () => {
-  const { data: accountData, isLoading: accountLoading, error: accountError, lastUpdated } = useRealAccountData(true)
+  const { data: accountData, isLoading: accountLoading, error: accountError, lastUpdated, isStale } = useRealAccountData(true)
   const { data: testActivity } = useTestTradingActivity()
   const account = accountData?.account ?? {}
   const brokerName = getBrokerDisplayName(account.broker_name)
@@ -94,6 +95,8 @@ const Dashboard: React.FC = () => {
             </div>
           </div>
         </div>
+
+        <BrokerDataStaleBanner isStale={isStale} lastUpdated={lastUpdated} />
 
         {/* Metrics Grid - Only 4 Essential Cards */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">

@@ -154,7 +154,12 @@ class ConsoleBroker(BrokerInterface):
         return []
 
     def get_order_status(self, order_id: str) -> dict[str, object]:
-        return {"order_status": "complete", "orderid": order_id, "price": self.ltp_fallback}
+        return {
+            "order_status": "complete",
+            "orderid": order_id,
+            "price": self.ltp_fallback,
+            "average_price": self.ltp_fallback,
+        }
 
     def get_open_orders(self) -> Optional[list[dict[str, object]]]:
         return []

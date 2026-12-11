@@ -1,5 +1,6 @@
 """Flask API server for React dashboard and symbol search."""
 
+import hmac
 import os
 import json
 import logging
@@ -11,7 +12,34 @@ from pathlib import Path
 logger = logging.getLogger("api_server")
 
 app = Flask(__name__)
-CORS(app)
+
+_DEFAULT_ALLOWED_ORIGINS = (
+    "http://localhost:3000,http://127.0.0.1:3000,"
+    "http://localhost:3005,http://127.0.0.1:3005,"
+    "http://localhost:4000,http://127.0.0.1:4000"
+)
+
+
+def _allowed_origins() -> list[str]:
+    configured = os.getenv("DASHBOARD_ALLOWED_ORIGINS", _DEFAULT_ALLOWED_ORIGINS)
+    return [origin.strip() for origin in configured.split(",") if origin.strip()]
+
+
+CORS(app, origins=_allowed_origins())
+
+
+@app.before_request
+def _require_api_token_for_changes():
+    """Require DASHBOARD_API_TOKEN for requests that change configuration or state."""
+    token = os.getenv("DASHBOARD_API_TOKEN", "").strip()
+    if not token or request.method in {"GET", "HEAD", "OPTIONS"}:
+        return None
+    supplied = request.headers.get("X-API-Token", "")
+    if not hmac.compare_digest(supplied.encode(), token.encode()):
+        return jsonify({"error": "Unauthorized"}), 401
+    return None
+
+
 DAILY_PNL_FILE = Path("logs") / "daily_pnl.json"
 DASHBOARD_DATA_FILE = Path("logs") / "dashboard_data.json"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -1115,4 +1143,9 @@ if __name__ == "__main__":
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     )
-    app.run(host="0.0.0.0", port=5003, debug=False)
+    if not os.getenv("DASHBOARD_API_TOKEN", "").strip():
+        logger.warning(
+            "DASHBOARD_API_TOKEN is not set: instrument and reset endpoints are "
+            "unauthenticated. Keep the port on localhost or set a token."
+        )
+    app.run(host=os.getenv("API_BIND_HOST", "0.0.0.0"), port=5003, debug=False)

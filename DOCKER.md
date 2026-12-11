@@ -76,6 +76,14 @@ docker compose logs -f
 ```
 
 Open the React dashboard at [http://localhost:3005](http://localhost:3005).
+
+Compose publishes ports `3005`, `4000` and `5003` on `127.0.0.1` only, because
+the dashboard and its API can change instrument settings and reset records. To
+reach it from another device, set `DASHBOARD_BIND_ADDRESS=0.0.0.0` in `.env`
+on a trusted network and also set `DASHBOARD_API_TOKEN`. When a token is set,
+direct `POST`, `PUT` and `DELETE` calls to the APIs must send it in an
+`X-API-Token` header; the dashboard's own proxy adds it for you. Anyone who can
+open the dashboard page can still use it, so do not expose it to the internet.
 Stop the services with:
 
 ```sh
