@@ -56,7 +56,9 @@ export function buildMetricsFromAngelOne(
   
   // Get margin info from account
   const availableMargin = parseFloat(
-    account.availableMargin ??
+    account.net_balance ??
+      account.net ??
+      account.availableMargin ??
       account.available_margin ??
       account.availablecash ??
       account.availableCash ??

@@ -180,10 +180,10 @@ def test_daily_archive_is_updated_in_place(tmp_path):
 
     assert dashboard._write_daily_pnl_snapshot({"positions": [{"pnl": 10.456}]}, archive, now)
     assert dashboard._write_daily_pnl_snapshot({"positions": [{"pnl": 20}]}, archive, now)
+    assert json.loads(archive.read_text())["2026-12"]["10"]["pnl"] == 20
     archive.write_text("{broken")
-    assert dashboard._write_daily_pnl_snapshot({"positions": [{"pnl": 30}]}, archive, now)
-
-    assert json.loads(archive.read_text())["2026-12"]["10"]["pnl"] == 30
+    assert dashboard._write_daily_pnl_snapshot({"positions": [{"pnl": 30}]}, archive, now) is False
+    assert archive.read_text() == "{broken"
 
 
 def test_one_off_export_writes_a_snapshot(monkeypatch, tmp_path, synced):
@@ -229,3 +229,90 @@ def test_full_refresh_records_the_broker_snapshot_time(tmp_path, synced):
 
     snapshot = json.loads(path.read_text())
     assert snapshot["broker_snapshot_at"] == snapshot["timestamp"]
+
+
+def test_partial_refresh_preserves_failed_section_and_does_not_sync_history(tmp_path, synced):
+    client = FakeAngelClient(funds={"availablecash": "1"})
+    provider = DashboardDataProvider(client)
+    path = tmp_path / "snapshot.json"
+    provider.write_dashboard_json(str(path))
+    previous = json.loads(path.read_text())
+
+    def fail_positions():
+        raise RuntimeError("positions unavailable")
+
+    client.positions = fail_positions
+    provider.write_dashboard_json(str(path))
+    partial = json.loads(path.read_text())
+
+    assert partial["positions"] == previous["positions"]
+    assert partial["positions_snapshot_at"] == previous["positions_snapshot_at"]
+    assert partial["orders_snapshot_at"] >= previous["orders_snapshot_at"]
+    assert partial["broker_snapshot_at"] == previous["broker_snapshot_at"]
+    assert partial["broker_sections_ok"] == {"positions": False, "orders": True, "account": True}
+    assert len(synced) == 1
+    assert dashboard._extract_daily_pnl_snapshot_data(partial, date.today())[2] is False
+
+
+def test_partial_first_refresh_does_not_create_empty_snapshot(tmp_path, synced):
+    client = FakeAngelClient(funds={"availablecash": "1"})
+    client.positions = lambda: (_ for _ in ()).throw(RuntimeError("positions unavailable"))
+    path = tmp_path / "snapshot.json"
+
+    with pytest.raises(RuntimeError, match="incomplete broker data"):
+        DashboardDataProvider(client).write_dashboard_json(str(path))
+    assert not path.exists()
+    assert not synced
+
+
+def test_fresh_positions_are_published_when_order_refresh_fails(tmp_path, synced):
+    client = FakeAngelClient(funds={"availablecash": "10"})
+    provider = DashboardDataProvider(client)
+    path = tmp_path / "snapshot.json"
+    provider.write_dashboard_json(str(path))
+    previous = json.loads(path.read_text())
+    client.positions = lambda: [{"tradingsymbol": "NEW", "exchange": "NFO", "netqty": "65", "pnl": "10"}]
+    client.order_book = lambda: (_ for _ in ()).throw(RuntimeError("orders unavailable"))
+
+    provider.write_dashboard_json(str(path))
+    partial = json.loads(path.read_text())
+
+    assert partial["positions"][0]["symbol"] == "NEW"
+    assert partial["orders"] == previous["orders"]
+    assert partial["orders_snapshot_at"] == previous["orders_snapshot_at"]
+    assert partial["broker_sections_ok"]["orders"] is False
+    assert partial["broker_snapshot_at"] == previous["broker_snapshot_at"]
+    assert len(synced) == 1
+
+
+@pytest.mark.parametrize("failed_section,client_method", [
+    ("positions", "positions"),
+    ("orders", "order_book"),
+    ("account", "funds"),
+])
+def test_each_broker_section_retains_last_good_value_and_recovers(tmp_path, synced, failed_section, client_method):
+    client = FakeAngelClient(funds={"availablecash": "10"})
+    provider = DashboardDataProvider(client)
+    path = tmp_path / "snapshot.json"
+    provider.write_dashboard_json(str(path))
+    original = json.loads(path.read_text())
+    original_method = getattr(client, client_method)
+
+    def fail():
+        raise RuntimeError("broker unavailable")
+
+    setattr(client, client_method, fail)
+    provider.write_dashboard_json(str(path))
+    partial = json.loads(path.read_text())
+    assert partial[failed_section] == original[failed_section]
+    assert partial[f"{failed_section}_snapshot_at"] == original[f"{failed_section}_snapshot_at"]
+    assert partial["broker_sections_ok"][failed_section] is False
+    assert partial["broker_snapshot_at"] == original["broker_snapshot_at"]
+    assert len(synced) == 1
+
+    setattr(client, client_method, original_method)
+    provider.write_dashboard_json(str(path))
+    recovered = json.loads(path.read_text())
+    assert all(recovered["broker_sections_ok"].values())
+    assert recovered["broker_snapshot_at"] == recovered["timestamp"]
+    assert len(synced) == 2

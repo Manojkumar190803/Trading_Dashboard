@@ -9,3 +9,9 @@ replay_reports_sample/
 .coverage
 logs/
 data/.angel_session.json*
+data/.backup_postgres_password
+/data/*.db
+/data/*.db-shm
+/data/*.db-wal
+/data/*.db.init.lock
+/data/*.dump

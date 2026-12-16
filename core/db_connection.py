@@ -101,6 +101,19 @@ class DatabaseConnection:
     def get_session(cls) -> Session:
         """Get a new database session"""
         if cls._session_factory is None:
+            db_url = os.getenv("DB_URL", "sqlite:///data/trading.db")
+            parsed_url = make_url(db_url)
+            database = parsed_url.database
+            if (
+                parsed_url.get_backend_name() == "sqlite"
+                and database not in (None, "", ":memory:")
+                and not Path(database).expanduser().is_file()
+            ):
+                raise RuntimeError("Database not initialized: existing SQLite file is unavailable")
+            from core.db_sync import _ready
+
+            _ready()
+        if cls._session_factory is None:
             raise RuntimeError("Database not initialized. Call DatabaseConnection.initialize() first")
         return cls._session_factory()
 
@@ -123,7 +136,7 @@ class DatabaseConnection:
     @classmethod
     def is_initialized(cls) -> bool:
         """Check if database is initialized"""
-        return cls._engine is not None
+        return cls._engine is not None and cls._session_factory is not None
 
 
 # Context manager for sessions
@@ -166,6 +179,10 @@ def init_db_connection():
     parsed_url = make_url(db_url)
     if parsed_url.get_backend_name() == "sqlite" and parsed_url.database not in (None, "", ":memory:"):
         database_path = Path(parsed_url.database).expanduser().resolve()
+        require_existing = os.getenv("SQLITE_REQUIRE_EXISTING", "").lower() in {"1", "true", "yes"}
+        allow_create = os.getenv("SQLITE_ALLOW_CREATE", "").lower() in {"1", "true", "yes"}
+        if require_existing and not allow_create and not database_path.is_file():
+            raise RuntimeError(f"Required existing SQLite database is unavailable: {database_path}")
         database_path.parent.mkdir(parents=True, exist_ok=True)
         with Path(f"{database_path}.init.lock").open("a") as lock_file:
             fcntl.flock(lock_file, fcntl.LOCK_EX)

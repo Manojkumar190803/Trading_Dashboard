@@ -3,10 +3,12 @@ import { AlertTriangle } from 'lucide-react'
 interface BrokerDataStaleBannerProps {
   isStale: boolean
   lastUpdated: string | null
+  sections?: { section: string; lastUpdated: string | null; isStale: boolean }[]
 }
 
-const BrokerDataStaleBanner: React.FC<BrokerDataStaleBannerProps> = ({ isStale, lastUpdated }) => {
+const BrokerDataStaleBanner: React.FC<BrokerDataStaleBannerProps> = ({ isStale, lastUpdated, sections = [] }) => {
   if (!isStale) return null
+  const staleSections = sections.filter((section) => section.isStale)
 
   return (
     <div
@@ -15,10 +17,11 @@ const BrokerDataStaleBanner: React.FC<BrokerDataStaleBannerProps> = ({ isStale, 
     >
       <AlertTriangle size={18} className="mt-0.5 shrink-0" aria-hidden="true" />
       <p>
-        <strong>Broker data is stale.</strong> Positions and orders were last read from Angel One
-        {lastUpdated ? ` at ${new Date(lastUpdated).toLocaleTimeString('en-IN')}` : ''}. Prices may
-        still update, but the position, order and stop-loss details shown here may be outdated. Verify
-        directly with the broker.
+        <strong>Broker data is stale.</strong>{' '}
+        {staleSections.length
+          ? staleSections.map((section) => `${section.section}: ${section.lastUpdated ? new Date(section.lastUpdated).toLocaleTimeString('en-IN') : 'unavailable'}`).join('; ')
+          : `Last confirmed${lastUpdated ? ` at ${new Date(lastUpdated).toLocaleTimeString('en-IN')}` : ' time unavailable'}`}.
+        Prices may still update while position, order or stop-loss details are outdated. Verify directly with the broker.
       </p>
     </div>
   )

@@ -30,10 +30,14 @@ export const useInstruments = (includeArchived = false) => {
     try {
       const response = await fetch('/api/instruments')
       const data = await response.json()
+      if (!response.ok) throw new Error(data.error || `Failed to fetch instruments (${response.status})`)
+      if (!Array.isArray(data.instruments)) throw new Error('Instrument response is invalid')
       const allResponse = includeArchived
         ? await fetch('/api/instruments/debug/all')
         : null
-      const allData = allResponse?.ok ? await allResponse.json() : { instruments: [] }
+      if (allResponse && !allResponse.ok) throw new Error(`Failed to fetch archived instruments (${allResponse.status})`)
+      const allData = allResponse ? await allResponse.json() : { instruments: [] }
+      if (!Array.isArray(allData.instruments)) throw new Error('Archived instrument response is invalid')
       
       const transformInstrument = (inst: any) => ({
         id: inst.id.toString(),

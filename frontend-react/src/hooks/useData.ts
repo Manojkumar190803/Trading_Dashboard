@@ -1,7 +1,7 @@
 import { useEffect, useCallback, useRef, useState } from 'react'
 import { fetchAndParseCSV, getTodayDateString, watchFile } from '@/utils/files'
 import { parseCSV } from '@/utils/format'
-import { isBrokerDataStale, isSnapshotFromToday } from '@/utils/snapshot-freshness'
+import { brokerSectionTime, isBrokerDataStale, isBrokerSectionStale, isSnapshotFromToday } from '@/utils/snapshot-freshness'
 import { StrategyAlert, Trade, EquityCurvePoint, TestTradingActivity } from '@/types'
 
 /**
@@ -294,6 +294,10 @@ export const useRealAccountData = (
   const [brokerSnapshot, setBrokerSnapshot] = useState<{
     timestamp?: string | null
     broker_snapshot_at?: string | null
+    positions_snapshot_at?: string | null
+    orders_snapshot_at?: string | null
+    account_snapshot_at?: string | null
+    broker_sections_ok?: Partial<Record<'positions' | 'orders' | 'account', boolean>>
   } | null>(null)
   const [clock, setClock] = useState(() => new Date())
   const hasSuccessfulFetch = useRef(false)
@@ -339,6 +343,10 @@ export const useRealAccountData = (
     setBrokerSnapshot({
       timestamp: accountData.timestamp,
       broker_snapshot_at: accountData.broker_snapshot_at,
+      positions_snapshot_at: accountData.positions_snapshot_at,
+      orders_snapshot_at: accountData.orders_snapshot_at,
+      account_snapshot_at: accountData.account_snapshot_at,
+      broker_sections_ok: accountData.broker_sections_ok,
     })
     setLastUpdated(new Date(snapshotTime as string).toISOString())
     setError(null)
@@ -386,8 +394,13 @@ export const useRealAccountData = (
   }, [shouldFetch, fetchData, applySnapshot, refreshInterval, subscribeToStream])
 
   const isStale = data !== null && isBrokerDataStale(brokerSnapshot, clock)
+  const brokerSections = data === null ? [] : (['positions', 'orders', 'account'] as const).map((section) => ({
+    section,
+    lastUpdated: brokerSectionTime(brokerSnapshot, section),
+    isStale: isBrokerSectionStale(brokerSnapshot, section, clock),
+  }))
 
-  return { data, isLoading, error, lastUpdated, isStale, refetch: fetchData }
+  return { data, isLoading, error, lastUpdated, isStale, brokerSections, refetch: fetchData }
 }
 
 export const useTestTradingActivity = () => {
@@ -440,6 +453,7 @@ export const useDailyPnL = (year: number, month: number) => {
     year: number
     month_num: number
     days: Record<string, { pnl: number; trades: number; color: string }>
+    history_warning?: string | null
     month_summary: {
       total_pnl: number
       best_day: { day: number | null; pnl: number }
@@ -458,10 +472,9 @@ export const useDailyPnL = (year: number, month: number) => {
       setError(null)
       
       const response = await fetch(`/api/analytics/daily?year=${year}&month=${month}`)
-      if (response.ok) {
-        const data = await response.json()
-        setDailyData(data)
-      }
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(data.error || `Historical P&L request failed (${response.status})`)
+      setDailyData(data)
     } catch (err) {
       console.debug('Failed to fetch daily P&L analytics')
       setError(err instanceof Error ? err.message : 'Failed to fetch daily data')

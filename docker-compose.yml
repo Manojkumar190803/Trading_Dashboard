@@ -29,6 +29,7 @@ services:
       BACKEND_URL: http://127.0.0.1:5003
       NODE_ENV: development
       DB_URL: sqlite:////app/data/trading.db
+      SQLITE_REQUIRE_EXISTING: "true"
     ports:
       - "${DASHBOARD_BIND_ADDRESS:-127.0.0.1}:${DASHBOARD_HOST_PORT:-3005}:3000"
       - "${DASHBOARD_BIND_ADDRESS:-127.0.0.1}:4000:4000"
@@ -44,9 +45,57 @@ services:
       timeout: 5s
       retries: 3
 
+  backup_postgres:
+    image: postgres:16-alpine
+    profiles: ["backup"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: trading_backup
+      POSTGRES_DB: trading_backup
+      POSTGRES_PASSWORD_FILE: /run/secrets/backup_postgres_password
+    secrets:
+      - backup_postgres_password
+    volumes:
+      - backup_postgres_data:/var/lib/postgresql/data
+    networks:
+      - backup_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trading_backup -d trading_backup"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  backup_worker:
+    image: ${BACKUP_WORKER_IMAGE:-openalgo_buying_setups-trading_platform}
+    profiles: ["backup"]
+    restart: unless-stopped
+    entrypoint: ["python3", "/backup/backup_sqlite_to_postgres.py"]
+    environment:
+      BACKUP_POSTGRES_PASSWORD_FILE: /run/secrets/backup_postgres_password
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-3600}
+    secrets:
+      - backup_postgres_password
+    volumes:
+      - ./scripts/backup_sqlite_to_postgres.py:/backup/backup_sqlite_to_postgres.py:ro
+      - ./data:/backup/data:ro
+      - ./logs:/backup/logs:ro
+      - ./logs:/backup/status
+    networks:
+      - backup_network
+    depends_on:
+      backup_postgres:
+        condition: service_healthy
+
 volumes:
   angel_session:
+  backup_postgres_data:
+
+secrets:
+  backup_postgres_password:
+    file: ./data/.backup_postgres_password
 
 networks:
   default:
     name: trading-network
+  backup_network:
+    internal: true

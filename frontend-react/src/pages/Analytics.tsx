@@ -1,4 +1,4 @@
-import { useMemo, useState, useCallback } from 'react'
+import { useMemo, useState, useCallback, useEffect } from 'react'
 import {
   AreaChart,
   Area,
@@ -16,7 +16,7 @@ import {
   Pie,
   Cell,
 } from 'recharts'
-import { TrendingUp, Target, Trophy, Zap, Download, RotateCcw, BarChart3, Activity } from 'lucide-react'
+import { AlertTriangle, ChevronLeft, ChevronRight, TrendingUp, Target, Trophy, Zap, Download, RotateCcw, BarChart3, Activity } from 'lucide-react'
 import {
   Card,
   MetricCard,
@@ -31,6 +31,22 @@ import { formatCurrency, formatPercent, getValueColor, formatNumber } from '@/ut
 import { exportAnalyticsCSV, resetAnalytics } from '@/utils/csv-export'
 import { clsx } from 'clsx'
 
+interface HistoricalTrade {
+  id: number
+  strategy: string
+  symbol: string
+  entry_time: string | null
+  exit_time: string | null
+  entry_qty: number
+  exit_qty: number | null
+  entry_price: number
+  exit_price: number | null
+  pnl: number | null
+  status: string | null
+}
+
+const HISTORY_PAGE_SIZE = 25
+
 const Analytics: React.FC = () => {
   const { trades, refetch } = useAnalyticsTrades()
   const { data: testActivity } = useTestTradingActivity()
@@ -40,11 +56,73 @@ const Analytics: React.FC = () => {
     const now = new Date()
     return { year: now.getFullYear(), month: now.getMonth() + 1 }
   })
-  const { dailyData, reset: resetDaily } = useDailyPnL(selectedPeriod.year, selectedPeriod.month)
+  const { dailyData, error: dailyError, reset: resetDaily } = useDailyPnL(selectedPeriod.year, selectedPeriod.month)
   const selectedDailyData = dailyData?.year === selectedPeriod.year
     && dailyData.month_num === selectedPeriod.month
     ? dailyData
     : null
+  const historyWarning = dailyError || selectedDailyData?.history_warning
+  const [historyPage, setHistoryPage] = useState(0)
+  const [historyTrades, setHistoryTrades] = useState<HistoricalTrade[]>([])
+  const [historyHasMore, setHistoryHasMore] = useState(false)
+  const [historyLoading, setHistoryLoading] = useState(true)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const [backupStatus, setBackupStatus] = useState<{ state: string; last_success: string | null; interval_seconds: number } | null>(null)
+
+  useEffect(() => {
+    let active = true
+    const loadBackupStatus = async () => {
+      try {
+        const response = await fetch(`/logs/sqlite_backup_status.json?t=${Date.now()}`, { cache: 'no-store' })
+        if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) throw new Error('Backup status unavailable')
+        const payload = await response.json()
+        if (typeof payload.state !== 'string') throw new Error('Invalid backup status')
+        if (active) setBackupStatus(payload)
+      } catch {
+        if (active) setBackupStatus(null)
+      }
+    }
+    void loadBackupStatus()
+    const interval = window.setInterval(() => void loadBackupStatus(), 30000)
+    return () => { active = false; window.clearInterval(interval) }
+  }, [])
+
+  const backupTime = backupStatus?.last_success ? new Date(backupStatus.last_success).getTime() : NaN
+  const backupHealthy = backupStatus?.state === 'ok' && Number.isFinite(backupTime)
+    && Date.now() - backupTime < Math.max(backupStatus.interval_seconds || 3600, 60) * 2000
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let active = true
+    setHistoryLoading(true)
+    const loadHistory = async () => {
+      try {
+        const response = await fetch(`/api/db/trades?days=0&limit=${HISTORY_PAGE_SIZE}&offset=${historyPage * HISTORY_PAGE_SIZE}`, {
+          signal: controller.signal,
+          cache: 'no-store',
+        })
+        const payload = await response.json().catch(() => ({}))
+        if (!response.ok) throw new Error(payload.error || `Trade history request failed (${response.status})`)
+        if (!Array.isArray(payload.trades)) throw new Error('Trade history response is invalid')
+        if (!active) return
+        setHistoryTrades(payload.trades)
+        setHistoryHasMore(Boolean(payload.has_more))
+        setHistoryError(null)
+      } catch (error) {
+        if (!active || controller.signal.aborted) return
+        setHistoryError(error instanceof Error ? error.message : 'Trade history is unavailable')
+      } finally {
+        if (active) setHistoryLoading(false)
+      }
+    }
+    void loadHistory()
+    const interval = window.setInterval(() => void loadHistory(), 30000)
+    return () => {
+      active = false
+      controller.abort()
+      window.clearInterval(interval)
+    }
+  }, [historyPage])
   
   // Use API summary if available, otherwise fall back to trades-based summary
   const summary = apiSummary.trades_completed > 0 ? {
@@ -150,6 +228,12 @@ const Analytics: React.FC = () => {
 
   return (
     <div className="space-y-8">
+      {historyWarning && (
+        <div role="alert" className="flex items-start gap-2 rounded border border-amber-500/50 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+          <AlertTriangle size={18} className="shrink-0" />
+          <span>{historyWarning}</span>
+        </div>
+      )}
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
@@ -177,6 +261,10 @@ const Analytics: React.FC = () => {
             Reset
           </button>
         </div>
+      </div>
+
+      <div role="status" className={clsx('text-sm', backupHealthy ? 'text-emerald-400' : 'text-amber-400')}>
+        PostgreSQL backup: {backupHealthy ? `last saved ${new Date(backupTime).toLocaleString('en-IN')}` : 'unavailable or overdue'}
       </div>
 
       <section className="space-y-4 border-t border-bg-tertiary pt-6">
@@ -665,6 +753,45 @@ const Analytics: React.FC = () => {
           monthSummary={selectedDailyData?.month_summary || null}
         />
       </div>
+      </section>
+
+      <section className="space-y-4 border-t border-bg-tertiary pt-6">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="text-lg font-semibold text-text-primary">Stored Trade History</h2>
+          <div className="flex items-center gap-2">
+            <button type="button" title="Previous page" aria-label="Previous trade history page" disabled={historyPage === 0 || historyLoading} onClick={() => setHistoryPage((page) => page - 1)} className="rounded p-1 text-text-secondary hover:bg-bg-tertiary disabled:opacity-40"><ChevronLeft size={18} /></button>
+            <span className="text-xs text-text-secondary">{historyPage + 1}</span>
+            <button type="button" title="Next page" aria-label="Next trade history page" disabled={!historyHasMore || historyLoading} onClick={() => setHistoryPage((page) => page + 1)} className="rounded p-1 text-text-secondary hover:bg-bg-tertiary disabled:opacity-40"><ChevronRight size={18} /></button>
+          </div>
+        </div>
+        {historyError ? (
+          <p role="alert" className="text-sm text-accent-red">Trade history unavailable: {historyError}</p>
+        ) : historyLoading ? (
+          <p className="text-sm text-text-secondary">Loading trade history...</p>
+        ) : historyTrades.length === 0 ? (
+          <p className="text-sm text-text-secondary">No stored trades.</p>
+        ) : (
+          <div className="overflow-x-auto rounded border border-bg-tertiary">
+            <table className="w-full text-sm">
+              <thead className="bg-bg-secondary text-xs text-text-secondary">
+                <tr>{['Time', 'Strategy', 'Symbol', 'Qty', 'Entry', 'Exit', 'P&L'].map((label) => <th key={label} className="px-4 py-3 text-left">{label}</th>)}</tr>
+              </thead>
+              <tbody>
+                {historyTrades.map((trade) => (
+                  <tr key={trade.id} className="border-t border-bg-tertiary">
+                    <td className="whitespace-nowrap px-4 py-3 text-xs text-text-secondary">{trade.exit_time || trade.entry_time ? new Date(trade.exit_time || trade.entry_time || '').toLocaleString('en-IN') : '—'}</td>
+                    <td className="px-4 py-3">{trade.strategy}</td>
+                    <td className="whitespace-nowrap px-4 py-3 font-mono text-xs">{trade.symbol}</td>
+                    <td className="px-4 py-3 font-mono">{trade.exit_qty ?? trade.entry_qty}</td>
+                    <td className="px-4 py-3 font-mono">{formatCurrency(trade.entry_price, 2)}</td>
+                    <td className="px-4 py-3 font-mono">{trade.exit_price === null ? '—' : formatCurrency(trade.exit_price, 2)}</td>
+                    <td className={clsx('px-4 py-3 font-mono font-semibold', trade.pnl === null ? 'text-text-secondary' : getValueColor(trade.pnl))}>{trade.pnl === null ? '—' : formatCurrency(trade.pnl, 2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
     </div>
   )

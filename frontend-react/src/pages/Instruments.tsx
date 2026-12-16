@@ -55,7 +55,7 @@ const Instruments: React.FC = () => {
     resetTrailingStopsConfig,
     exportInstruments,
   } = useAppStore()
-  const { instruments, isLoading, error, addInstrument: apiAddInstrument, updateInstrument: apiUpdateInstrument, deleteInstrument: apiDeleteInstrument, toggleInstrument: apiToggleInstrument } = useInstruments(true)
+  const { instruments, isLoading, error, fetchInstruments, addInstrument: apiAddInstrument, updateInstrument: apiUpdateInstrument, deleteInstrument: apiDeleteInstrument, toggleInstrument: apiToggleInstrument } = useInstruments(true)
   const [showForm, setShowForm] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [searchTerm, setSearchTerm] = useState('')
@@ -171,10 +171,10 @@ const Instruments: React.FC = () => {
   const inactiveInstruments = filteredInstruments.filter((instrument) => !instrument.status)
 
   useEffect(() => {
-    if (!isLoading) {
+    if (!isLoading && !error) {
       void exportInstruments(instruments)
     }
-  }, [exportInstruments, instruments, isLoading, trailingStopsConfig])
+  }, [exportInstruments, instruments, isLoading, error, trailingStopsConfig])
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -564,7 +564,16 @@ const Instruments: React.FC = () => {
 
       {/* Instruments Table */}
       <div className="bg-bg-secondary rounded-lg border border-bg-tertiary overflow-hidden">
-        {activeInstruments.length === 0 ? (
+        {error ? (
+          <div role="alert" className="text-center py-12">
+            <AlertCircle size={48} className="mx-auto mb-3 text-accent-red" />
+            <p className="text-text-primary font-semibold">Instruments could not be loaded.</p>
+            <p className="mt-1 text-text-secondary">{error}</p>
+            <button type="button" className="mt-3 text-accent-cyan underline" onClick={() => void fetchInstruments()}>
+              Retry
+            </button>
+          </div>
+        ) : activeInstruments.length === 0 ? (
           <div className="text-center py-12">
             <AlertCircle size={48} className="mx-auto text-text-tertiary mb-4" />
             <p className="text-text-secondary">No active instruments match these filters.</p>

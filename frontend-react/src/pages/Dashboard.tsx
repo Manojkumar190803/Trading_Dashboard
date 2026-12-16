@@ -42,7 +42,7 @@ const getBrokerDisplayName = (brokerName: unknown): string => {
 }
 
 const Dashboard: React.FC = () => {
-  const { data: accountData, isLoading: accountLoading, error: accountError, lastUpdated, isStale } = useRealAccountData(true)
+  const { data: accountData, isLoading: accountLoading, error: accountError, lastUpdated, isStale, brokerSections } = useRealAccountData(true)
   const { data: testActivity } = useTestTradingActivity()
   const account = accountData?.account ?? {}
   const brokerName = getBrokerDisplayName(account.broker_name)
@@ -50,6 +50,8 @@ const Dashboard: React.FC = () => {
   const metrics = {
     net_mtm: getAccountAmount(account, ['mtm', 'm2munrealized', 'pnl']),
     available_margin: getAccountAmount(account, [
+      'net_balance',
+      'net',
       'availableMargin',
       'available_margin',
       'availablecash',
@@ -96,7 +98,7 @@ const Dashboard: React.FC = () => {
           </div>
         </div>
 
-        <BrokerDataStaleBanner isStale={isStale} lastUpdated={lastUpdated} />
+        <BrokerDataStaleBanner isStale={isStale} lastUpdated={lastUpdated} sections={brokerSections} />
 
         {/* Metrics Grid - Only 4 Essential Cards */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -109,7 +111,7 @@ const Dashboard: React.FC = () => {
             trend={isProfit ? 'up' : 'down'}
           />
           <MetricCard
-            label="Available margin"
+            label="Net balance"
             value={formatCurrency(metrics.available_margin)}
             sublabel={
               <span

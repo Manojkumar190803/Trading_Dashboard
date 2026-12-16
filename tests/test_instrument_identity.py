@@ -59,6 +59,50 @@ def test_background_persistence_uses_default_sqlite_when_url_unset(monkeypatch, 
         DatabaseConnection.close_all()
 
 
+def test_database_session_recovers_after_startup_failure(monkeypatch, tmp_path):
+    from core import db_sync
+    from core.db_connection import init_db_connection
+
+    database_path = tmp_path / "existing.db"
+    monkeypatch.setenv("DB_URL", f"sqlite:///{database_path}")
+    DatabaseConnection.close_all()
+    try:
+        init_db_connection()
+        DatabaseConnection.close_all()
+        monkeypatch.setattr(db_sync, "_next_init_attempt", 0.0)
+        with DatabaseConnection.get_session() as session:
+            assert session.execute(text("SELECT count(*) FROM instruments")).scalar_one() == 0
+    finally:
+        DatabaseConnection.close_all()
+
+
+def test_database_session_does_not_create_missing_sqlite_on_recovery(monkeypatch, tmp_path):
+    database_path = tmp_path / "missing.db"
+    monkeypatch.setenv("DB_URL", f"sqlite:///{database_path}")
+    DatabaseConnection.close_all()
+    with pytest.raises(RuntimeError, match="not initialized"):
+        DatabaseConnection.get_session()
+    assert not database_path.exists()
+
+
+def test_required_sqlite_database_cannot_be_silently_created_on_startup(monkeypatch, tmp_path):
+    from core.db_connection import init_db_connection
+
+    database_path = tmp_path / "missing.db"
+    monkeypatch.setenv("DB_URL", f"sqlite:///{database_path}")
+    monkeypatch.setenv("SQLITE_REQUIRE_EXISTING", "true")
+    DatabaseConnection.close_all()
+    try:
+        with pytest.raises(RuntimeError, match="existing SQLite"):
+            init_db_connection()
+        assert not database_path.exists()
+        monkeypatch.setenv("SQLITE_ALLOW_CREATE", "true")
+        init_db_connection()
+        assert database_path.exists()
+    finally:
+        DatabaseConnection.close_all()
+
+
 def test_instrument_api_round_trip_on_sqlite(monkeypatch, tmp_path):
     import api_server
     from core.db_connection import init_db_connection
@@ -79,6 +123,39 @@ def test_instrument_api_round_trip_on_sqlite(monkeypatch, tmp_path):
         assert instrument["executionMode"] == "LIVE"
         assert instrument["maxLosingTradesPerDay"] == 2
         assert instrument["calculatedLotSize"] == 130
+    finally:
+        DatabaseConnection.close_all()
+
+
+def test_trade_history_api_returns_all_dates_with_pagination(monkeypatch, tmp_path):
+    import api_server
+    from core.db_connection import init_db_connection
+    from core.db_models import OrderSide, Trade, TradeStatus
+
+    monkeypatch.setenv("DB_URL", f"sqlite:///{tmp_path / 'history.db'}")
+    DatabaseConnection.close_all()
+    try:
+        init_db_connection()
+        with DatabaseConnection.get_session() as session:
+            for index in range(3):
+                session.add(Trade(
+                    strategy_name="EMA21", symbol=f"TEST{index}CE",
+                    entry_time=datetime(2020, 1, index + 1, 10), entry_price=100,
+                    entry_qty=65, entry_side=OrderSide.BUY,
+                    exit_time=datetime(2020, 1, index + 1, 11), exit_price=100,
+                    exit_qty=65, pnl=0, status=TradeStatus.EXIT,
+                    trade_date=datetime(2020, 1, index + 1),
+                ))
+            session.commit()
+        client = api_server.app.test_client()
+        first = client.get("/api/db/trades?days=0&limit=2&offset=0").get_json()
+        second = client.get("/api/db/trades?days=0&limit=2&offset=2").get_json()
+        assert [row["symbol"] for row in first["trades"]] == ["TEST2CE", "TEST1CE"]
+        assert first["has_more"] is True
+        assert first["trades"][0]["pnl"] == 0.0
+        assert first["trades"][0]["exit_time"].startswith("2020-01-03T11:00")
+        assert [row["symbol"] for row in second["trades"]] == ["TEST0CE"]
+        assert second["has_more"] is False
     finally:
         DatabaseConnection.close_all()
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { isBrokerDataStale, isSnapshotFromToday } from '../src/utils/snapshot-freshness.js'
+import { brokerSectionTime, isBrokerDataStale, isBrokerSectionStale, isSnapshotFromToday } from '../src/utils/snapshot-freshness.js'
 
 const now = new Date(2026, 11, 10, 14, 30)
 
@@ -33,13 +33,29 @@ test('flags positions and orders that were not re-read from the broker recently'
     broker_snapshot_at: '2026-12-10T09:00:00',
   }
   assert.equal(isBrokerDataStale(tickRefreshed, afternoon), true)
-  assert.equal(isBrokerDataStale({ broker_snapshot_at: '2026-12-10T13:58:00' }, afternoon), false)
+  assert.equal(isBrokerDataStale({ broker_snapshot_at: '2026-12-10T13:59:30' }, afternoon), false)
 })
 
 test('falls back to the snapshot timestamp and treats unreadable times as stale', () => {
   const afternoon = new Date(2026, 11, 10, 14, 0)
-  assert.equal(isBrokerDataStale({ timestamp: '2026-12-10T13:59:00' }, afternoon), false)
+  assert.equal(isBrokerDataStale({ timestamp: '2026-12-10T13:59:30' }, afternoon), false)
   assert.equal(isBrokerDataStale({ timestamp: '2026-12-10T09:00:00' }, afternoon), true)
   assert.equal(isBrokerDataStale({}, afternoon), true)
   assert.equal(isBrokerDataStale(null, afternoon), true)
+})
+
+test('uses independent section times and flags failures immediately', () => {
+  const afternoon = new Date(2026, 11, 10, 14, 0)
+  const snapshot = {
+    broker_snapshot_at: '2026-12-10T13:50:00',
+    positions_snapshot_at: '2026-12-10T13:58:00',
+    orders_snapshot_at: '2026-12-10T13:59:55',
+    account_snapshot_at: '2026-12-10T13:59:55',
+    broker_sections_ok: { positions: false, orders: true, account: true },
+  }
+  assert.equal(brokerSectionTime(snapshot, 'orders'), snapshot.orders_snapshot_at)
+  assert.equal(isBrokerSectionStale(snapshot, 'positions', afternoon), true)
+  assert.equal(isBrokerSectionStale(snapshot, 'orders', afternoon), false)
+  assert.equal(isBrokerDataStale(snapshot, afternoon), true)
+  assert.equal(isBrokerSectionStale({ ...snapshot, positions_snapshot_at: null }, 'positions', afternoon), true)
 })

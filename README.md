@@ -35,6 +35,63 @@ SmartAPI portal, not the changing 6-digit code. See
 
 ## Running
 
+### PostgreSQL Backup
+
+SQLite remains the primary database. The optional `backup` Compose profile runs
+an isolated PostgreSQL server and a separate worker that saves a compressed,
+integrity-checked SQLite snapshot every hour. Each snapshot also includes the
+available `daily_pnl*.json`, `test_trading*.json`, analytics reset and trade
+files, and instrument configuration from `logs/`. File snapshots are captured
+separately from SQLite and are not an atomic cross-file transaction. Other
+runtime files, including strategy checkpoints and broker credentials, are not
+included. The Analytics page displays the last successful backup and warns if
+the backup is unavailable or overdue.
+
+The backup services do not expose PostgreSQL to the host. A separate password
+must be stored in `data/.backup_postgres_password` with permissions `600`; keep
+that file locally available and backed up securely. For a new backup setup,
+create the password only if it does not already exist:
+
+```bash
+if [ ! -e data/.backup_postgres_password ]; then
+  umask 077
+  openssl rand -base64 -out data/.backup_postgres_password 48
+fi
+```
+
+Do not replace an existing password: PostgreSQL retains the original password
+in its persistent volume. Once the password exists, start only the backup
+services with:
+
+```bash
+docker compose --profile backup up -d --no-deps backup_postgres backup_worker
+```
+
+The worker takes an initial snapshot on startup and retries failures after one
+minute. Set `BACKUP_INTERVAL_SECONDS` to change the default 3600-second interval
+(minimum 60 seconds). PostgreSQL stores append-only compressed snapshot
+archives, not continuously synchronized queryable copies or an automatic
+failover database. Check worker logs with:
+
+```bash
+docker compose --profile backup logs --tail=50 backup_worker
+```
+
+To list snapshots and restore one into a new directory without replacing the
+live database, replace `ID` with a snapshot ID:
+
+```bash
+docker compose --profile backup exec backup_worker python3 /backup/backup_sqlite_to_postgres.py --list
+docker compose --profile backup exec backup_worker python3 /backup/backup_sqlite_to_postgres.py --restore ID --target /backup/status/restore-ID
+```
+
+The restored files appear under `logs/restore-ID/`. Review them before any
+manual recovery; never replace the live database while trading is active.
+Snapshots are never deleted automatically and consume disk space. PostgreSQL's
+Docker volume is on the same machine, so it is not an off-machine backup and
+does not protect against loss of the machine or its storage. The hourly interval
+means changes since the most recent successful backup may be lost.
+
 ### Single Strategy
 
 ```bash
@@ -128,9 +185,10 @@ order acknowledgement:
   waits 30 seconds and then protects the position using the entry trigger as an
   estimate and raises a risk alert to verify it.
 
-The dashboard shows a "Broker data is stale" warning when positions and orders
-have not been re-read from Angel One for five minutes, even if live prices are
-still updating.
+The dashboard shows a "Broker data is stale" warning when a broker section
+fails to refresh or its last confirmation is more than 60 seconds old, even if
+live prices are still updating. Positions and Orderbook use the snapshot stream
+with a five-second local fallback; this does not increase broker request rates.
 
 When upgrading mid-session, existing same-day per-instrument loss counters are
 imported into the shared strategy counter without deleting the original files.
@@ -237,6 +295,12 @@ openalgo_buying_setups/
 
 The application uses SQLite for persistent data storage. Docker stores the database in `data/trading.db`, which is mounted into the container.
 
+Docker requires the existing database file and will not silently create an empty replacement if the mount is unavailable. For a genuinely new installation without existing data, initialize it explicitly before starting the application:
+
+```bash
+docker compose run --rm --no-deps -e SQLITE_ALLOW_CREATE=true trading_platform python core/db_migrations.py --create
+```
+
 For local, read-only database access:
 
 ```bash
@@ -246,6 +310,14 @@ For local, read-only database access:
 ```
 
 SQLite is file-based; these commands do not start a database server or trading services. Database records are in `data/trading.db`; logs and other state under `logs/` must be backed up separately.
+The optional PostgreSQL backup includes selected analytics and forward-test
+files, but not every runtime file; see [PostgreSQL Backup](#postgresql-backup).
+
+The [dashboard guide](DASHBOARD.md) covers the historical Analytics calendar,
+paginated stored trade history, backup status, and Active Logs availability
+warnings. Stored trade rows do not reliably identify Live versus Test mode.
+If macOS offloads active project files, Docker may report I/O errors; keep the
+database, backup credential, and active `logs/` files locally available.
 
 ### Quick Setup
 ```bash
@@ -275,20 +347,21 @@ docker compose run --rm --no-deps -e SOURCE_DB_URL trading_platform python -m sc
 The copy uses a read-only consistent PostgreSQL snapshot, checks row counts and foreign keys, and refuses to overwrite an existing `data/trading.db`. It leaves PostgreSQL unchanged. Confirm the copied instrument configuration and account data before starting trading. Changes made to PostgreSQL after the copy are not synchronized. For local execution outside Docker, change any existing `DB_URL` in `.env` to `sqlite:///data/trading.db` after migrating. Back up SQLite with SQLite's backup API rather than copying the database file alone while WAL mode is active.
 
 ### Available Database Tables
-| Table | Purpose | Rows |
-|-------|---------|------|
-| `trades` | Individual trade entry/exit records | 0 |
-| `positions` | Active positions and P&L | 0 |
-| `orders` | Broker order details and status | 0 |
-| `strategy_configs` | Strategy parameter sets | 0 |
-| `daily_pnl` | Daily P&L summary by strategy | 0 |
-| `logs` | Event logs, alerts, signals | 0 |
-| `account_summary` | Account balance snapshots | 0 |
+| Table | Purpose |
+|-------|---------|
+| `instruments` | Dashboard instrument configuration and status |
+| `trades` | Individual trade entry/exit records |
+| `positions` | Active positions and P&L |
+| `orders` | Broker order details and status |
+| `strategy_configs` | Strategy parameter sets |
+| `daily_pnl` | Daily P&L summary by strategy |
+| `logs` | Event logs, alerts, signals |
+| `account_summary` | Account balance snapshots |
 
 ### API Endpoints (Port 5003)
 ```
 ✅ GET  /api/health                    → Health check
-✅ GET  /api/db/trades                 → Recent trades (filters: days, strategy, symbol)
+✅ GET  /api/db/trades                 → Trades (days=0 for all dates; limit and offset pagination)
 ✅ GET  /api/db/positions              → Active positions
 ✅ GET  /api/db/daily-pnl              → Daily summary (filters: strategy)
 ✅ GET  /api/db/logs                   → Event logs (filters: hours, level, strategy, symbol)

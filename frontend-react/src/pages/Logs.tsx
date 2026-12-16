@@ -77,6 +77,7 @@ const Logs: React.FC = () => {
   const [atmLocks, setAtmLocks] = useState<Record<string, AtmLockSnapshot>>({})
   const [atmLocksLoaded, setAtmLocksLoaded] = useState(false)
   const [logs, setLogs] = useState<LogEntry[]>([])
+  const [monitoringWarning, setMonitoringWarning] = useState<string | null>(null)
   const [alerts, setAlerts] = useState<AlertEntry[]>([])
   const [dismissedAlertIds, setDismissedAlertIds] = useState<Set<string>>(new Set())
   const processedAlertIds = useRef(new Set<string>())
@@ -183,6 +184,7 @@ const Logs: React.FC = () => {
       setStoreLogs([])
       setLogs([])
       setAlerts([])
+      setMonitoringWarning(null)
       return
     }
 
@@ -197,17 +199,30 @@ const Logs: React.FC = () => {
             .filter((instrument) => instrument.executionMode === 'TEST')
             .map((instrument) => `monitoring_test_${instrument.id}_${dateStr}.csv`),
         ]
+        const missingFiles: string[] = []
         const monitoringRows = (await Promise.all(monitoringFiles.map(async (filename) => {
-          const response = await fetch(
-            `/logs/${filename}?t=${Date.now()}`,
-          )
-          if (!response.ok) return []
-          const text = await response.text()
-          return Papa.parse<Record<string, string>>(
-            text,
-            { header: true, skipEmptyLines: true },
-          ).data
+          try {
+            const response = await fetch(`/logs/${filename}?t=${Date.now()}`)
+            if (!response.ok) throw new Error(`HTTP ${response.status}`)
+            if (!response.headers.get('content-type')?.toLowerCase().includes('text/csv')) {
+              throw new Error('Monitoring file was not returned as CSV')
+            }
+            const text = await response.text()
+            return Papa.parse<Record<string, string>>(
+              text,
+              { header: true, skipEmptyLines: true },
+            ).data
+          } catch (error) {
+            console.error(`Unable to load ${filename}:`, error)
+            missingFiles.push(filename)
+            return []
+          }
         }))).flat()
+        if (missingFiles.length === monitoringFiles.length) {
+          setMonitoringWarning(`Monitoring data unavailable: ${missingFiles.join(', ')}. Showing the last available logs.`)
+          return
+        }
+        setMonitoringWarning(missingFiles.length ? `Monitoring data unavailable: ${missingFiles.join(', ')}` : null)
         console.log('📋 Monitoring rows:', monitoringRows.length)
 
         const candleDataByKey = new Map<string, LogEntry['candleOhlc']>()
@@ -278,7 +293,7 @@ const Logs: React.FC = () => {
         setStoreLogs(logs)
       } catch (error) {
         console.error('❌ Error loading logs:', error)
-        setStoreLogs([])
+        setMonitoringWarning('Unable to load monitoring data. Showing the last available logs.')
       }
     }
     
@@ -1155,6 +1170,12 @@ const Logs: React.FC = () => {
             Export 3-Min Logs
           </button>
         </div>
+
+        {monitoringWarning && (
+          <div role="status" className="text-sm text-accent-yellow">
+            {monitoringWarning}
+          </div>
+        )}
 
         {/* Strategy Sections - Always show CE/PE blocks */}
         {(() => {

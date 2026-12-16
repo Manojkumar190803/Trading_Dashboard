@@ -7,6 +7,7 @@ import threading
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
@@ -20,12 +21,41 @@ from core.angel_client import (
 logger = logging.getLogger("core.dashboard_data")
 
 BROKER_NAME = "angel"
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _completed_order_on_date(order: object, trading_date: date) -> bool:
+    if not isinstance(order, dict):
+        return False
+    status = str(order.get("order_status") or order.get("status") or "").lower()
+    if status not in {"complete", "filled", "executed"}:
+        return False
+    timestamp = order.get("timestamp") or order.get("created_at") or order.get("order_timestamp")
+    if not timestamp:
+        return False
+    try:
+        if isinstance(timestamp, datetime):
+            order_time = timestamp
+        else:
+            timestamp_text = str(timestamp).strip()
+            try:
+                order_time = datetime.fromisoformat(timestamp_text.replace("Z", "+00:00"))
+            except ValueError:
+                order_time = datetime.strptime(timestamp_text, "%d-%b-%Y %H:%M:%S")
+        if order_time.tzinfo is not None:
+            order_time = order_time.astimezone(IST)
+        return order_time.date() == trading_date
+    except (TypeError, ValueError):
+        return False
 
 
 def _extract_daily_pnl_snapshot_data(
     dashboard_data: dict,
     trading_date: date,
 ) -> tuple[float, int, bool]:
+    sections = dashboard_data.get("broker_sections_ok") or {}
+    if sections and not all(sections.get(section) is True for section in ("positions", "orders", "account")):
+        return 0.0, 0, False
     positions = dashboard_data.get("positions") or []
     account = dashboard_data.get("account") or {}
     position_values = []
@@ -60,34 +90,15 @@ def _extract_daily_pnl_snapshot_data(
 
     orders_data = dashboard_data.get("orders") or {}
     orders = orders_data.get("orders", []) if isinstance(orders_data, dict) else orders_data
+    completed_orders = [order for order in orders if _completed_order_on_date(order, trading_date)]
     completed_entries_today = 0
-    for order in orders:
-        if not isinstance(order, dict):
-            continue
-        order_status = str(order.get("order_status") or order.get("status") or "").lower()
+    for order in completed_orders:
         action = str(order.get("action") or order.get("side") or "").upper()
-        if order_status not in {"complete", "filled", "executed"} or action != "BUY":
-            continue
-        timestamp = order.get("timestamp") or order.get("created_at") or order.get("order_timestamp")
-        if not timestamp:
-            continue
-        try:
-            if isinstance(timestamp, datetime):
-                order_time = timestamp
-            else:
-                timestamp_text = str(timestamp).strip()
-                try:
-                    order_time = datetime.fromisoformat(timestamp_text.replace("Z", "+00:00"))
-                except ValueError:
-                    order_time = datetime.strptime(timestamp_text, "%d-%b-%Y %H:%M:%S")
-            if order_time.tzinfo is not None:
-                local_timezone = datetime.now().astimezone().tzinfo
-                order_time = order_time.astimezone(local_timezone)
-        except (TypeError, ValueError):
-            continue
-        if order_time.date() == trading_date:
+        if action == "BUY":
             completed_entries_today += 1
 
+    if trading_date.weekday() >= 5 and not completed_orders:
+        return pnl, completed_entries_today, False
     return pnl, completed_entries_today, has_pnl_data or completed_entries_today > 0
 
 
@@ -111,8 +122,13 @@ def _write_daily_pnl_snapshot(
     try:
         with archive_path.open("r", encoding="utf-8") as handle:
             archive = json.load(handle)
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(archive, dict):
+            raise ValueError("daily P&L archive must contain an object")
+    except FileNotFoundError:
         archive = {}
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        logger.error("Cannot read daily P&L archive %s; preserving existing file: %s", archive_path, exc)
+        return False
 
     month_data = archive.setdefault(month_key, {})
     month_data[day_key] = {
@@ -120,6 +136,8 @@ def _write_daily_pnl_snapshot(
         "trades": trade_count,
         "updated_at": captured_at.isoformat(),
     }
+    if captured_at.weekday() >= 5:
+        month_data[day_key]["confirmed_trading_activity"] = True
     temporary_path = archive_path.with_suffix(archive_path.suffix + ".tmp")
     temporary_path.write_text(json.dumps(archive, indent=2), encoding="utf-8")
     os.replace(temporary_path, archive_path)
@@ -133,6 +151,7 @@ class DashboardDataProvider:
         self.client = client
         self.strategy_tag = strategy_tag
         self._snapshot_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
 
     @classmethod
     def from_env(cls, strategy_tag: str = "HD_Strategy") -> "DashboardDataProvider":
@@ -226,8 +245,10 @@ class DashboardDataProvider:
                 self._first_value(data, "utiliseddebits", "utilisedDebits", "used_margin")
             )
 
+            net_balance = self._first_value(data, "net", "net_balance")
             normalized = dict(data)
             normalized.update({
+                "net_balance": cash if net_balance is None else self._safe_float(net_balance),
                 "available_balance": cash,
                 "availableMargin": cash,
                 "margin": cash,
@@ -263,24 +284,70 @@ class DashboardDataProvider:
 
     def write_dashboard_json(self, output_path: Optional[str] = None) -> str:
         """Write account data to JSON file for React dashboard to read."""
+        with self._refresh_lock:
+            return self._write_dashboard_json(output_path)
+
+    def _write_dashboard_json(self, output_path: Optional[str] = None) -> str:
         if output_path is None:
             output_path = Path(__file__).parent.parent / "logs" / "dashboard_data.json"
         else:
             output_path = Path(output_path)
 
-        data = self.get_account_summary()
+        results = {}
+        section_times = {}
+        for section, fetch in (
+            ("positions", self._fetch_positions),
+            ("orders", self._fetch_orders),
+            ("account", self._fetch_account_info),
+        ):
+            try:
+                results[section] = fetch()
+                section_times[section] = datetime.now().isoformat()
+            except Exception:
+                logger.warning("Broker %s refresh failed; retaining last confirmed data", section)
 
-        # Ensure directory exists
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         with self._snapshot_lock:
+            try:
+                with output_path.open("r", encoding="utf-8") as handle:
+                    previous = json.load(handle)
+                if not isinstance(previous, dict):
+                    raise ValueError("Invalid existing dashboard snapshot")
+            except FileNotFoundError:
+                previous = {}
+            except (OSError, ValueError):
+                logger.exception("Cannot read previous dashboard snapshot")
+                raise
+
+            sections_ok = {section: section in results for section in ("positions", "orders", "account")}
+            if any(not sections_ok[section] and section not in previous for section in sections_ok):
+                raise RuntimeError("Cannot publish incomplete broker data without a previous snapshot")
+            captured_at = datetime.now().isoformat()
+            data = dict(previous)
+            data.update({"timestamp": captured_at, "mode": "live", "broker_sections_ok": sections_ok})
+            for section in sections_ok:
+                if sections_ok[section]:
+                    data[section] = results[section]
+                    data[f"{section}_snapshot_at"] = section_times[section]
+                else:
+                    data[f"{section}_snapshot_at"] = previous.get(f"{section}_snapshot_at") or previous.get("broker_snapshot_at") or previous.get("timestamp")
+            data["account"] = dict(data["account"])
+            if sections_ok["positions"]:
+                data["account"].update(self._pnl_from_positions(data["positions"]))
+            data["account"]["broker_name"] = BROKER_NAME
+            if all(sections_ok.values()):
+                data["broker_snapshot_at"] = captured_at
+
             temporary_path = output_path.with_suffix(output_path.suffix + ".tmp")
             with temporary_path.open("w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
             os.replace(temporary_path, output_path)
-            _write_daily_pnl_snapshot(data, output_path.parent / "daily_pnl.json")
+            if all(sections_ok.values()):
+                _write_daily_pnl_snapshot(data, output_path.parent / "daily_pnl.json")
 
-        db_sync.sync_dashboard_snapshot(data)
+        if all(sections_ok.values()):
+            db_sync.sync_dashboard_snapshot(data)
 
         logger.info(f"Dashboard data written to {output_path}")
         return str(output_path)

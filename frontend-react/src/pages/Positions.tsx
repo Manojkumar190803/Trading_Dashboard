@@ -206,10 +206,11 @@ const LiveTickCard = memo(
 LiveTickCard.displayName = 'LiveTickCard'
 
 const Positions: React.FC = () => {
-  const { data: accountData, isLoading: dataLoading, lastUpdated, isStale } = useRealAccountData(true, {
+  const { data: accountData, isLoading: dataLoading, lastUpdated: lastConfirmed, isStale, brokerSections } = useRealAccountData(true, {
     refreshInterval: 5000,
     subscribeToStream: true,
   })
+  const lastUpdated = brokerSections.find((section) => section.section === 'positions')?.lastUpdated ?? lastConfirmed
   const { data: testActivity, isLoading: testLoading } = useTestTradingActivity()
   const currentTime = useCurrentTime()
   const [strategyStatus, setStrategyStatus] = useState<{
@@ -371,7 +372,7 @@ const Positions: React.FC = () => {
         </SectionTitle>
       </div>
 
-      <BrokerDataStaleBanner isStale={isStale} lastUpdated={lastUpdated} />
+      <BrokerDataStaleBanner isStale={isStale} lastUpdated={lastUpdated} sections={brokerSections} />
 
       {/* Metrics Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">

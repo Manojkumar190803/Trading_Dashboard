@@ -267,6 +267,16 @@ def test_funds_accept_zero_balance_and_failures_are_not_mocked():
         missing._fetch_account_info()
 
 
+def test_net_balance_matches_the_broker_net_field():
+    funds = {"availablecash": "41225.73", "net": "48933.5258", "utiliseddebits": "-7707.7958"}
+    account = make_provider(FakeAngelClient(funds=funds))._fetch_account_info()
+    assert account["net_balance"] == pytest.approx(48933.5258)
+    assert account["availableMargin"] == pytest.approx(41225.73)
+
+    no_net = make_provider(FakeAngelClient(funds={"availablecash": "10"}))._fetch_account_info()
+    assert no_net["net_balance"] == 10
+
+
 def test_position_tick_updates_active_position_and_account_pnl(tmp_path):
     provider = make_provider(FakeAngelClient())
     snapshot_path = tmp_path / "dashboard_data.json"

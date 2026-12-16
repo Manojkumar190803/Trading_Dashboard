@@ -16,10 +16,11 @@ import { exportExecutionLogCSV, exportOrdersCSV } from '@/utils/csv-export'
 import { clsx } from 'clsx'
 
 const Orderbook: React.FC = () => {
-  const { data: accountData, isLoading: dataLoading, lastUpdated, isStale } = useRealAccountData(true, {
-    refreshInterval: 60000,
-    subscribeToStream: false,
+  const { data: accountData, isLoading: dataLoading, lastUpdated: lastConfirmed, isStale, brokerSections } = useRealAccountData(true, {
+    refreshInterval: 5000,
+    subscribeToStream: true,
   })
+  const lastUpdated = brokerSections.find((section) => section.section === 'orders')?.lastUpdated ?? lastConfirmed
   const { data: testActivity, isLoading: testLoading } = useTestTradingActivity()
   const currentTime = useCurrentTime()
 
@@ -162,7 +163,7 @@ const Orderbook: React.FC = () => {
         </p>
       </div>
 
-      <BrokerDataStaleBanner isStale={isStale} lastUpdated={lastUpdated} />
+      <BrokerDataStaleBanner isStale={isStale} lastUpdated={lastUpdated} sections={brokerSections} />
 
       {/* Order Status Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">

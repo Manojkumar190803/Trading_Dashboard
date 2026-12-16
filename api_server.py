@@ -417,7 +417,7 @@ def get_daily_analytics():
     """Return a month of daily P&L from persistent snapshots and the database."""
     try:
         import calendar
-        from datetime import datetime
+        from datetime import date, datetime
 
         today = datetime.now()
         try:
@@ -429,23 +429,35 @@ def get_daily_analytics():
             return jsonify({"error": "year or month is out of range"}), 400
 
         archive = {}
-        if DAILY_PNL_FILE.exists():
-            try:
-                with DAILY_PNL_FILE.open("r", encoding="utf-8") as handle:
-                    archive = json.load(handle)
-            except (OSError, json.JSONDecodeError):
-                pass
+        archive_available = False
+        archive_error = False
+        try:
+            with DAILY_PNL_FILE.open("r", encoding="utf-8") as handle:
+                archive = json.load(handle)
+            if not isinstance(archive, dict):
+                raise ValueError("daily P&L archive must contain an object")
+            archive_available = True
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            logger.warning("Could not load daily P&L archive: %s", exc)
+            archive = {}
+            archive_error = True
 
         month_key = f"{year}-{month:02d}"
         stored_daily_pnl = dict(archive.get(month_key, {}))
 
         # Database rows fill days that do not yet have an archive snapshot.
+        database_available = False
         try:
             database_daily_pnl = _load_daily_pnl_from_database(year, month)
+            database_available = True
             for day_key, day_data in database_daily_pnl.items():
                 stored_daily_pnl.setdefault(day_key, day_data)
         except Exception as db_err:
             logger.debug("Could not load daily P&L from database: %s", db_err)
+        if not database_available and not archive_available:
+            return jsonify({"error": "Historical P&L storage is unavailable. Existing records were not reset."}), 503
 
         current_day_data = None
         if (year, month) == (today.year, today.month) and DASHBOARD_DATA_FILE.exists():
@@ -459,6 +471,8 @@ def get_daily_analytics():
                     pnl, trades, has_daily_data = _extract_daily_pnl_snapshot_data(data, today.date())
                     if has_daily_data:
                         current_day_data = {"pnl": pnl, "trades": trades}
+                        if today.weekday() >= 5:
+                            current_day_data["confirmed_trading_activity"] = True
             except (OSError, ValueError, TypeError):
                 pass
 
@@ -475,6 +489,20 @@ def get_daily_analytics():
                 day_data = current_day_data
             pnl = float(day_data.get("pnl", 0) or 0)
             trades = int(day_data.get("trades", 0) or 0)
+            calendar_date = date(year, month, day)
+            if calendar_date.weekday() >= 5 and trades == 0 and pnl != 0 and not day_data.get("confirmed_trading_activity"):
+                previous_friday = calendar_date - timedelta(days=calendar_date.weekday() - 4)
+                if (previous_friday.year, previous_friday.month) == (year, month):
+                    previous_data = stored_daily_pnl.get(str(previous_friday.day))
+                else:
+                    previous_data = archive.get(previous_friday.strftime("%Y-%m"), {}).get(str(previous_friday.day))
+                    if previous_data is None:
+                        try:
+                            previous_data = _load_daily_pnl_from_database(previous_friday.year, previous_friday.month).get(str(previous_friday.day))
+                        except Exception as db_err:
+                            logger.debug("Could not load previous daily P&L from database: %s", db_err)
+                if previous_data is not None and float(previous_data.get("pnl", 0) or 0) == pnl:
+                    pnl = 0.0
             if trades == 0 and pnl == 0:
                 color = "gray"
             elif pnl < -2000:
@@ -516,6 +544,12 @@ def get_daily_analytics():
             "year": year,
             "month_num": month,
             "days": days,
+            "history_warning": (
+                "Database unavailable; historical P&L may be incomplete."
+                if not database_available else
+                "P&L archive unavailable; historical P&L may be incomplete."
+                if archive_error else None
+            ),
             "month_summary": {
                 "total_pnl": round(total_pnl, 2),
                 "best_day": {"day": best_day, "pnl": round(best_pnl, 2) if best_day else 0},
@@ -591,6 +625,9 @@ def get_trades():
         symbol = request.args.get("symbol")
         days = request.args.get("days", default=7, type=int)
         limit = request.args.get("limit", default=100, type=int)
+        offset = request.args.get("offset", default=0, type=int)
+        if days < 0 or limit < 1 or offset < 0:
+            return jsonify({"error": "Invalid trade history pagination"}), 400
         
         with DatabaseSession() as session:
             query = session.query(Trade)
@@ -604,11 +641,14 @@ def get_trades():
                 query = query.filter(Trade.symbol == symbol)
             
             # Filter by date range
-            cutoff_date = datetime.utcnow() - timedelta(days=days)
-            query = query.filter(Trade.trade_date >= cutoff_date)
+            if days > 0:
+                cutoff_date = datetime.utcnow() - timedelta(days=days)
+                query = query.filter(Trade.trade_date >= cutoff_date)
             
             # Order by latest first
-            trades = query.order_by(Trade.trade_date.desc()).limit(limit).all()
+            records = query.order_by(Trade.trade_date.desc(), Trade.id.desc()).offset(offset).limit(limit + 1).all()
+            has_more = len(records) > limit
+            trades = records[:limit]
             
             return jsonify({
                 "trades": [
@@ -619,14 +659,17 @@ def get_trades():
                         "entry_time": t.entry_time.isoformat() if t.entry_time else None,
                         "entry_price": float(t.entry_price),
                         "entry_qty": t.entry_qty,
-                        "exit_price": float(t.exit_price) if t.exit_price else None,
-                        "pnl": float(t.pnl) if t.pnl else None,
+                        "exit_time": t.exit_time.isoformat() if t.exit_time else None,
+                        "exit_qty": t.exit_qty,
+                        "exit_price": float(t.exit_price) if t.exit_price is not None else None,
+                        "pnl": float(t.pnl) if t.pnl is not None else None,
                         "pnl_percentage": t.pnl_percentage,
                         "status": t.status.value if t.status else None,
                     }
                     for t in trades
                 ],
                 "count": len(trades),
+                "has_more": has_more,
                 "filters": {"strategy": strategy, "symbol": symbol, "days": days}
             }), 200
     
