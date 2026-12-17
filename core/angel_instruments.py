@@ -145,6 +145,7 @@ class InstrumentMaster:
         cache_dir: Optional[Path] = None,
         download: Callable[[], list[dict[str, object]]] = _download_master,
         today: Optional[date] = None,
+        cleanup_stale: bool = True,
     ) -> "InstrumentMaster":
         """Load today's cached master, downloading it once per day."""
         directory = Path(cache_dir or os.getenv("ANGEL_INSTRUMENT_CACHE_DIR") or DEFAULT_CACHE_DIR)
@@ -172,9 +173,10 @@ class InstrumentMaster:
                         encoding="utf-8",
                     )
                     os.replace(temporary, cache_path)
-                    for stale in directory.glob("angel_instruments_*.json"):
-                        if stale != cache_path:
-                            stale.unlink(missing_ok=True)
+                    if cleanup_stale:
+                        for stale in directory.glob("angel_instruments_*.json"):
+                            if stale != cache_path:
+                                stale.unlink(missing_ok=True)
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         return cls(instruments)
@@ -206,6 +208,24 @@ class InstrumentMaster:
 
     def options(self, root: str, exchange: str) -> list[Instrument]:
         return self._options.get((exchange.upper(), root.upper()), [])
+
+    def option_lot_size(self, root: str, today: Optional[date] = None) -> tuple[int, date, str]:
+        trading_date = today or date.today()
+        candidates = [
+            option
+            for exchange in ("NFO", "BFO")
+            for option in self.options(root.strip().upper(), exchange)
+            if option.expiry and option.expiry >= trading_date
+        ]
+        if not candidates:
+            raise ValueError(f"No current option contracts found for {root}")
+        nearest_expiry = min(option.expiry for option in candidates)
+        nearest = [option for option in candidates if option.expiry == nearest_expiry]
+        lot_sizes = {option.lot_size for option in nearest}
+        exchanges = {option.exchange for option in nearest}
+        if len(lot_sizes) != 1 or len(exchanges) != 1 or next(iter(lot_sizes)) <= 1:
+            raise ValueError(f"Option lot size is unavailable or inconsistent for {root}")
+        return next(iter(lot_sizes)), nearest_expiry, next(iter(exchanges))
 
     def option_expiries(self, root: str, exchange: str) -> list[date]:
         return sorted({option.expiry for option in self.options(root, exchange) if option.expiry})

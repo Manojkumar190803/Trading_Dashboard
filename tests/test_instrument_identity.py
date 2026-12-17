@@ -127,6 +127,25 @@ def test_instrument_api_round_trip_on_sqlite(monkeypatch, tmp_path):
         DatabaseConnection.close_all()
 
 
+def test_symbol_lot_size_api_uses_current_broker_contract(monkeypatch):
+    import api_server
+    from core.angel_instruments import Instrument, InstrumentMaster
+    from datetime import date
+
+    expiry = date(2026, 12, 29)
+    instrument = Instrument("1", "BANKNIFTY29DEC2650000CE", "BANKNIFTY", "NFO", "OPTIDX", expiry, 50000, 30)
+    master = InstrumentMaster([instrument])
+    monkeypatch.setattr(api_server, "_today_ist", lambda: date(2026, 12, 17))
+    monkeypatch.setattr(InstrumentMaster, "load", lambda **kwargs: master)
+    client = api_server.app.test_client()
+
+    response = client.get("/api/symbols/lot-size?symbol=BANKNIFTY")
+    assert response.status_code == 200
+    assert response.get_json() == {"symbol": "BANKNIFTY", "lotSize": 30, "expiry": "2026-12-29", "exchange": "NFO"}
+    assert client.get("/api/symbols/lot-size?symbol=UNKNOWN").status_code == 404
+    assert client.get("/api/symbols/lot-size").status_code == 400
+
+
 def test_trade_history_api_returns_all_dates_with_pagination(monkeypatch, tmp_path):
     import api_server
     from core.db_connection import init_db_connection

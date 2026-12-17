@@ -235,6 +235,20 @@ def test_throttle_waits_between_calls_to_the_same_endpoint(make_client):
     assert client.sleeps == pytest.approx([angel.MIN_REQUEST_SPACING_SECONDS, angel.REQUEST_SPACING_SECONDS[angel.LTP_PATH]], abs=1e-3)
 
 
+def test_account_read_throttle_is_shared_across_client_instances(make_client):
+    first = make_client()
+    second = make_client()
+
+    first._throttle(angel.POSITION_PATH)
+    second._throttle(angel.ORDER_BOOK_PATH)
+
+    assert second.sleeps == pytest.approx([angel.MIN_REQUEST_SPACING_SECONDS], abs=1e-3)
+    gate_path = first.store.path.with_name(first.store.path.name + ".account-read-throttle.json")
+    assert json.loads(gate_path.read_text())["next_account_read"] == pytest.approx(
+        NOW + 2 * angel.MIN_REQUEST_SPACING_SECONDS, abs=1e-3
+    )
+
+
 def test_requests_retry_only_when_the_broker_rejected_them(make_client, monkeypatch):
     client = make_client()
     valid_session(client)

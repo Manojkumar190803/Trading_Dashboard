@@ -53,6 +53,7 @@ REQUEST_TIMEOUT_SECONDS = 15
 
 AUTH_ERROR_CODES = {"AG8001", "AG8002", "AG8003", "AB8050", "AB8051"}
 RATE_LIMIT_ERROR_CODES = {"AB1019", "AB2001"}
+SHARED_ACCOUNT_READ_PATHS = {POSITION_PATH, ORDER_BOOK_PATH, FUNDS_PATH}
 
 EXCHANGE_TYPES = {
     "NSE": 1,
@@ -407,10 +408,46 @@ class AngelOneClient:
     def _throttle(self, path: str) -> None:
         spacing = REQUEST_SPACING_SECONDS.get(path, MIN_REQUEST_SPACING_SECONDS)
         with self._throttle_lock:
+            if path in SHARED_ACCOUNT_READ_PATHS:
+                try:
+                    self._throttle_shared_account_read(spacing)
+                    self._last_request[path] = self._clock()
+                    return
+                except OSError as exc:
+                    logger.warning("Shared broker-read throttle unavailable; using local throttle: %s", exc)
+
             wait = self._last_request.get(path, 0.0) + spacing - self._clock()
             if wait > 0:
                 self._sleep(wait)
             self._last_request[path] = self._clock()
+
+    def _throttle_shared_account_read(self, spacing: float) -> None:
+        state_path = self.store.path.with_name(self.store.path.name + ".account-read-throttle.json")
+        lock_path = self.store.path.with_name(self.store.path.name + ".account-read-throttle.lock")
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    state = json.loads(state_path.read_text(encoding="utf-8"))
+                    if not isinstance(state, dict):
+                        state = {}
+                except FileNotFoundError:
+                    state = {}
+                except json.JSONDecodeError:
+                    state = {}
+
+                now = self._clock()
+                next_allowed = float(state.get("next_account_read", 0.0))
+                if now < next_allowed:
+                    self._sleep(next_allowed - now)
+                    now = max(self._clock(), next_allowed)
+                state["next_account_read"] = now + spacing
+                temporary_path = state_path.with_name(state_path.name + ".tmp")
+                temporary_path.write_text(json.dumps(state), encoding="utf-8")
+                os.replace(temporary_path, state_path)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
     def _secure_request(self, method: str, path: str, payload: Optional[dict[str, Any]] = None) -> Any:
         """Call an authenticated endpoint.

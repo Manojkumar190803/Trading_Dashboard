@@ -169,6 +169,16 @@ entry cutoff, maximum initial risk, partial-booking values, and daily losing
 trade limit are also applied. A dashboard monitoring end may bring the
 strategy's default 15:10 square-off earlier, but cannot delay it.
 
+The form and instrument list display the current nearest-expiry index-option
+lot size from Angel One's instrument master multiplied by the lot adjustment.
+They use the broker symbol, not the instrument's display name. If current
+metadata is unavailable or inconsistent, the quantity is shown as unavailable
+and the form cannot be saved with a guessed lot size. Existing stored calculated
+quantities are not silently changed; saving an instrument edit records the
+currently calculated quantity. A running strategy uses the contract metadata
+loaded at its own startup, so a later broker-master change is not by itself a
+change to that running strategy's order quantity.
+
 The daemon detects changes to active instrument settings and restarts the
 corresponding runner. Deactivation stops future strategy management on the
 next reconciliation; it does **not** cancel broker orders or close positions.

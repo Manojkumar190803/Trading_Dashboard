@@ -7,14 +7,6 @@ import { useInstruments } from '@/hooks/useInstruments'
 
 const STRATEGIES = ['21EMA', 'HD', 'CD', 'TC', '2BC', 'BO']
 
-// Lot size mapping by instrument
-const LOT_SIZE_MAP: Record<string, number> = {
-  'NIFTY': 65,
-  'NIFTY50': 65,
-  'BANKNIFTY': 30,
-  'SENSEX': 20,
-}
-
 const strategyBadgeClass = (strategy: string) => clsx(
   'px-3 py-1 rounded-full text-xs font-medium',
   strategy === '21EMA'
@@ -48,6 +40,12 @@ interface FormData {
   executionMode: 'LIVE' | 'TEST'
 }
 
+interface OptionLotSize {
+  lotSize: number
+  expiry: string
+  exchange: string
+}
+
 const Instruments: React.FC = () => {
   const {
     trailingStopsConfig,
@@ -69,6 +67,7 @@ const Instruments: React.FC = () => {
   const [isValidatingSymbol, setIsValidatingSymbol] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [validationMessage, setValidationMessage] = useState<string | null>(null)
+  const [optionLotSizes, setOptionLotSizes] = useState<Record<string, OptionLotSize>>({})
   const [formData, setFormData] = useState<FormData>({
     name: '',
     brokerSymbol: '',
@@ -157,9 +156,41 @@ const Instruments: React.FC = () => {
     setLocalTrailingConfig(trailingStopsConfig)
   }, [trailingStopsConfig])
 
-  const calculateLotSize = (instrumentName: string): number => {
-    const normalized = instrumentName.toUpperCase()
-    return LOT_SIZE_MAP[normalized] || 1
+  const lotSymbolsKey = [...new Set([
+    ...instruments.map((instrument) => instrument.brokerSymbol.trim().toUpperCase()),
+    formData.brokerSymbol.trim().toUpperCase(),
+  ].filter(Boolean))].sort().join('|')
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const loadOptionLotSizes = async () => {
+      const entries = await Promise.all(lotSymbolsKey.split('|').filter(Boolean).map(async (symbol) => {
+        try {
+          const response = await fetch(`/api/symbols/lot-size?symbol=${encodeURIComponent(symbol)}`, {
+            signal: controller.signal,
+            cache: 'no-store',
+          })
+          if (!response.ok) return null
+          const data = await response.json()
+          if (!Number.isInteger(data.lotSize) || data.lotSize <= 1) return null
+          return [symbol, { lotSize: data.lotSize, expiry: data.expiry, exchange: data.exchange }] as const
+        } catch {
+          return null
+        }
+      }))
+      if (!controller.signal.aborted) {
+        setOptionLotSizes(Object.fromEntries(entries.filter((entry) => entry !== null)))
+      }
+    }
+    const timer = window.setTimeout(() => void loadOptionLotSizes(), 300)
+    const interval = window.setInterval(() => void loadOptionLotSizes(), 60000)
+    return () => { controller.abort(); window.clearTimeout(timer); window.clearInterval(interval) }
+  }, [lotSymbolsKey])
+
+  const formLotSize = optionLotSizes[formData.brokerSymbol.trim().toUpperCase()]
+  const instrumentQuantity = (instrument: Instrument) => {
+    const metadata = optionLotSizes[instrument.brokerSymbol.trim().toUpperCase()]
+    return metadata ? metadata.lotSize * instrument.lotSizeAdjustment : '—'
   }
 
   const filteredInstruments = instruments.filter((inst) => {
@@ -208,8 +239,11 @@ const Instruments: React.FC = () => {
       return
     }
 
-    const baseLotSize = calculateLotSize(formData.name)
-    const lotSize = baseLotSize * formData.lotSizeAdjustment  // Apply adjustment multiplier
+    if (!formLotSize) {
+      setValidationMessage('Current option lot size is unavailable for this broker symbol.')
+      return
+    }
+    const lotSize = formLotSize.lotSize * formData.lotSizeAdjustment
 
     setIsSubmitting(true)
     
@@ -466,6 +500,7 @@ const Instruments: React.FC = () => {
               <label className="block text-sm font-medium text-text-secondary mb-2">Lot Size Adjustment</label>
               <input
                 type="number"
+                min="1"
                 step="1"
                 value={formData.lotSizeAdjustment}
                 onChange={(e) => setFormData({ ...formData, lotSizeAdjustment: parseInt(e.target.value) || 1 })}
@@ -475,7 +510,9 @@ const Instruments: React.FC = () => {
             <div>
               <label className="block text-sm font-medium text-text-secondary mb-2">Calculated Lot Size</label>
               <div className="w-full px-3 py-2 bg-bg-primary border border-bg-tertiary rounded-lg text-text-primary font-semibold">
-                {calculateLotSize(formData.name) * formData.lotSizeAdjustment} (Read-only) = {calculateLotSize(formData.name)} × {formData.lotSizeAdjustment}
+                {formLotSize
+                  ? `${formLotSize.lotSize * formData.lotSizeAdjustment} (Read-only) = ${formLotSize.lotSize} × ${formData.lotSizeAdjustment}`
+                  : 'Lot size unavailable'}
               </div>
             </div>
             <div>
@@ -620,7 +657,7 @@ const Instruments: React.FC = () => {
                     <td className="px-6 py-4 text-text-secondary font-mono">
                       {inst.maxLosingTradesPerDay}
                     </td>
-                    <td className="px-6 py-4 text-text-secondary font-mono">{inst.lotSize || calculateLotSize(inst.name)}</td>
+                    <td className="px-6 py-4 text-text-secondary font-mono">{instrumentQuantity(inst)}</td>
                     <td className="px-6 py-4 text-text-secondary text-sm">
                       <div>{formatMonitoringWindow(inst.monitoringStartTime, inst.monitoringEndTime)}</div>
                     </td>
@@ -916,7 +953,7 @@ const Instruments: React.FC = () => {
                       <span className={strategyBadgeClass(instrument.strategy)}>{instrument.strategy}</span>
                     </td>
                     <td className="px-6 py-4 font-mono text-text-secondary">
-                      {instrument.lotSize || calculateLotSize(instrument.name)}
+                      {instrumentQuantity(instrument)}
                     </td>
                     <td className="px-6 py-4 text-sm text-text-secondary">
                       <div>{formatMonitoringWindow(instrument.monitoringStartTime, instrument.monitoringEndTime)}</div>

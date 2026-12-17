@@ -43,6 +43,32 @@ def test_lookups_resolve_indices_and_options():
     assert InstrumentMaster([]).index("BANKNIFTY").token == INDEX_FALLBACK_TOKENS["BANKNIFTY"]
 
 
+def test_current_option_lot_size_uses_contract_root_and_expiry():
+    rows = RAW_ROWS + [
+        {"token": "56001", "symbol": "BANKNIFTY29DEC2650000CE", "name": "BANKNIFTY", "expiry": "29DEC2026",
+         "strike": "5000000.000000", "lotsize": "30", "instrumenttype": "OPTIDX", "exch_seg": "NFO"},
+    ]
+    master = InstrumentMaster(parse(rows))
+    assert master.option_lot_size("banknifty", date(2026, 12, 17)) == (30, date(2026, 12, 29), "NFO")
+    try:
+        master.option_lot_size("NIFTY", date(2026, 12, 17))
+    except ValueError as exc:
+        assert "No current option contracts" in str(exc)
+    else:
+        raise AssertionError("Expired options must not be used")
+
+
+def test_current_option_lot_size_rejects_conflicting_contracts():
+    rows = RAW_ROWS[:3] + [{**RAW_ROWS[2], "token": "55003", "lotsize": "75"}]
+    master = InstrumentMaster(parse(rows))
+    try:
+        master.option_lot_size("NIFTY", date(2026, 12, 10))
+    except ValueError as exc:
+        assert "inconsistent" in str(exc)
+    else:
+        raise AssertionError("Conflicting lot sizes must not be guessed")
+
+
 def test_master_is_downloaded_once_per_day_and_cached(tmp_path):
     downloads = []
 
@@ -61,3 +87,10 @@ def test_master_is_downloaded_once_per_day_and_cached(tmp_path):
     InstrumentMaster.load(tmp_path, download, today=date(2026, 12, 11))
     assert len(downloads) == 2
     assert not (tmp_path / "angel_instruments_20261210.json").exists()
+
+
+def test_master_lookup_can_preserve_older_caches(tmp_path):
+    existing = tmp_path / "angel_instruments_20261210.json"
+    existing.write_text("existing")
+    InstrumentMaster.load(tmp_path, lambda: RAW_ROWS, today=date(2026, 12, 11), cleanup_stale=False)
+    assert existing.read_text() == "existing"

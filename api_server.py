@@ -76,6 +76,25 @@ BASE_INDICES = [
 ]
 
 
+@app.route("/api/symbols/lot-size", methods=["GET"])
+def get_symbol_lot_size():
+    from core.angel_instruments import InstrumentMaster
+    from core.broker import AngelOneBroker
+
+    symbol = AngelOneBroker._normalize_script_name(request.args.get("symbol", ""))
+    if not symbol:
+        return jsonify({"error": "Broker symbol required"}), 400
+    try:
+        master = InstrumentMaster.load(today=_today_ist(), cleanup_stale=False)
+        lot_size, expiry, exchange = master.option_lot_size(symbol, _today_ist())
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except Exception:
+        logger.exception("Could not load option lot size for %s", symbol)
+        return jsonify({"error": "Current broker instrument metadata is unavailable"}), 503
+    return jsonify({"symbol": symbol, "lotSize": lot_size, "expiry": expiry.isoformat(), "exchange": exchange})
+
+
 @app.route("/api/symbols/search", methods=["GET"])
 def search_symbols():
     """
